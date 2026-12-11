@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Description>Avalonia 12 OpenGL NPR Pop-Art/Cel-Toon VRM stage control, 2D software fallback, pixel-neon frameless stage chrome, and pure-code electro audio synthesizer.</Description>
+    <Description>Pure Avalonia 12 3D VRM character host view (VrmCharacterView) with OpenGL NPR cel/pop-art rendering, automatic 2D fallback, part-aware click-through hit-testing, and auto framing.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/iron-water/FuFuVrm</RepositoryUrl>
     <RepositoryType>git</RepositoryType>

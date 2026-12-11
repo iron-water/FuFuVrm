@@ -2,10 +2,11 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
-    <Description>Offline regression test suite for FuFuVrm and FuFuVrm.Avalonia.</Description>
+    <Description>Offline regression test suite for FuFuVrm, FuFuVrm.Avalonia, and FuFuVrm.Stage.</Description>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\FuFuVrm\FuFuVrm.csproj" />
     <ProjectReference Include="..\..\src\FuFuVrm.Avalonia\FuFuVrm.Avalonia.csproj" />
+    <ProjectReference Include="..\..\src\FuFuVrm.Stage\FuFuVrm.Stage.csproj" />
   </ItemGroup>
 </Project>

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Description>Optional pixel-neon frameless stage chrome, stepped EQ equalizer bar, mood palettes, and pure-code PCM electro synthesizer for hosts like installers or showcases.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/iron-water/FuFuVrm</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md;../../LICENSE" Pack="true" PackagePath="/" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\FuFuVrm.Avalonia\FuFuVrm.Avalonia.csproj" />
+  </ItemGroup>
+</Project>

@@ -8,7 +8,7 @@ using Avalonia.Skia;
 using Avalonia.Threading;
 using SkiaSharp;
 
-namespace FuFuVrm.Avalonia;
+namespace FuFuVrm.Stage;
 
 /// <summary>
 /// Image-1 inspired stepped pixel EQ spectrum visualizer paired with a luminous cyan progress bar.
@@ -142,3 +142,4 @@ public sealed class PixelEqualizerBar : Control
         }
     }
 }
+

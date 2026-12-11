@@ -16,6 +16,37 @@ public sealed class StageCamera
     public float NearPlane { get; set; } = 0.08f;
     public float FarPlane { get; set; } = 40f;
 
+    /// <summary>
+    /// Automatically computes camera Eye and Target from the avatar's evaluated skeleton bounds
+    /// so models of any stature frame cleanly for FullBody desktop pets, UpperBody stages, or Bust portraits.
+    /// </summary>
+    public void AutoFrame(AvatarPose pose, AvatarFramingMode mode, float horizontalOffset = 0f, float aspect = 1f)
+    {
+        if (mode == AvatarFramingMode.Custom) return;
+
+        pose.EvaluateWorldMatrices();
+        var (min, max) = CharacterHitTester.ComputeSkeletonWorldBounds(pose);
+        var centerX = (min.X + max.X) * 0.5f + horizontalOffset;
+        var centerZ = (min.Z + max.Z) * 0.5f;
+        var totalH = MathF.Max(0.4f, max.Y - min.Y);
+
+        var (focusY, desiredSpanY) = mode switch
+        {
+            AvatarFramingMode.FullBody => (min.Y + totalH * 0.50f, totalH * 1.12f),
+            AvatarFramingMode.UpperBody => (min.Y + totalH * 0.72f, totalH * 0.58f),
+            AvatarFramingMode.Bust => (min.Y + totalH * 0.84f, totalH * 0.34f),
+            _ => (min.Y + totalH * 0.50f, totalH * 1.12f)
+        };
+
+        var halfFovRad = Math.Clamp(FieldOfViewDegrees, 12f, 75f) * 0.5f * VrmMath.DegToRad;
+        var dist = (desiredSpanY * 0.5f) / MathF.Tan(halfFovRad);
+        if (aspect < 0.9f)
+            dist /= MathF.Max(0.45f, aspect);
+
+        Target = new Vector3(centerX, focusY, centerZ);
+        Eye = new Vector3(centerX, focusY + totalH * 0.04f, centerZ + Math.Clamp(dist, 0.75f, 8f));
+    }
+
     public Matrix4x4 ViewMatrix => VrmMath.CreateLookAt(Eye, Target, Up);
 
     public Matrix4x4 CreateProjection(float aspect)

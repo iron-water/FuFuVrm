@@ -7,27 +7,30 @@ using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using FuFuVrm;
 using FuFuVrm.Avalonia;
+using FuFuVrm.Stage;
 
 namespace FuFuVrm.Preview;
 
 /// <summary>
-/// Frameless transparent pixel-neon stage preview sandbox for validating FuFuVrm rendering,
-/// shaders, SpringBone physics, LookAt gaze, 2-Bone IK control projection, and 2D fallback.
-/// Contains zero installer workflow or choreography scripts.
+/// Frameless transparent preview sandbox for validating FuFuVrm's character infrastructure
+/// in both Pure Desktop-Pet mode (zero stage chrome, full-body framing, part hit-testing, lip-sync)
+/// and optional Pixel-Neon Stage mode. Contains zero product choreography scripts.
 /// </summary>
 internal sealed class PreviewWindow : Window
 {
     private readonly PixelNeonStageCanvas _stageBackdrop;
-    private readonly VrmStageControl _vrmStage;
+    private readonly VrmCharacterView _characterView;
     private readonly PixelEqualizerBar _eqBar;
     private readonly ElectroSynthAudio _audio = new();
     private readonly TextBlock _diagText;
+    private readonly TextBlock _hitText;
     private readonly Button _ikProbeButton;
     private bool _ikPinned;
+    private bool _petOnlyMode;
 
     public PreviewWindow(string? initialVrmPath)
     {
-        Title = "FuFuVrm Stage Preview";
+        Title = "FuFuVrm Character Preview";
         Width = 1040;
         Height = 600;
         CanResize = true;
@@ -44,42 +47,66 @@ internal sealed class PreviewWindow : Window
             Mood = StageMood.DeepSpace
         };
 
-        _vrmStage = new VrmStageControl
+        _characterView = new VrmCharacterView
         {
             TrackPointerWithLookAt = true
         };
-        _vrmStage.Camera.Eye = new Vector3(0.45f, 1.24f, 2.35f);
-        _vrmStage.Camera.Target = new Vector3(0.45f, 1.12f, 0f);
+        _characterView.Camera.Eye = new Vector3(0.45f, 1.24f, 2.35f);
+        _characterView.Camera.Target = new Vector3(0.45f, 1.12f, 0f);
 
         if (!string.IsNullOrWhiteSpace(initialVrmPath) && File.Exists(initialVrmPath))
         {
-            try { _vrmStage.LoadAvatarFromFile(initialVrmPath); }
-            catch { _vrmStage.LoadProceduralPlaceholder(); }
+            try
+            {
+                if (initialVrmPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    _characterView.LoadFromManifest(initialVrmPath);
+                else
+                    _characterView.LoadAvatarFromFile(initialVrmPath);
+            }
+            catch
+            {
+                _characterView.LoadProceduralPlaceholder();
+            }
         }
 
         _eqBar = new PixelEqualizerBar
         {
-            Height = 76,
+            Height = 72,
             Progress = 0.68,
             Energy = 0.85f
         };
 
         _diagText = new TextBlock
         {
-            Text = _vrmStage.RendererDiagnostics,
+            Text = _characterView.RendererDiagnostics,
             FontFamily = new FontFamily("Consolas, Cascadia Mono, monospace"),
             FontSize = 11,
             Foreground = new SolidColorBrush(Color.Parse("#9BEAE3")),
             TextTrimming = TextTrimming.CharacterEllipsis
         };
 
-        _vrmStage.DiagnosticsChanged += text => _diagText.Text = text;
+        _hitText = new TextBlock
+        {
+            Text = "HIT: None",
+            FontFamily = new FontFamily("Consolas, Cascadia Mono, monospace"),
+            FontSize = 11,
+            Foreground = new SolidColorBrush(Color.Parse("#FF6EB4"))
+        };
+
+        _characterView.DiagnosticsChanged += text => _diagText.Text = text;
+        _characterView.PartClicked += hit =>
+        {
+            _hitText.Text = $"HIT: {hit.Part} ({hit.WorldPoint.X:F2}, {hit.WorldPoint.Y:F2}, {hit.WorldPoint.Z:F2})";
+            if (hit.Part is CharacterHitPart.Head or CharacterHitPart.Face)
+                _characterView.Controller.TriggerMoodReaction(CharacterMood.Happy, 1.4f);
+            _audio.Play(SynthCue.Click);
+        };
 
         var titleText = new TextBlock
         {
             Text = "FuFuVrm",
             FontFamily = new FontFamily("Segoe UI, Inter, sans-serif"),
-            FontSize = 34,
+            FontSize = 32,
             FontWeight = FontWeight.Black,
             FontStyle = FontStyle.Italic,
             Foreground = Brushes.White
@@ -107,7 +134,6 @@ internal sealed class PreviewWindow : Window
             Children = { muteBtn, minBtn, closeBtn }
         };
 
-        // Turnaround yaw slider (tests 3D full-body rotation & SpringBone inertia).
         var yawSlider = new Slider
         {
             Minimum = -180,
@@ -118,64 +144,79 @@ internal sealed class PreviewWindow : Window
         yawSlider.PropertyChanged += (_, args) =>
         {
             if (args.Property == Slider.ValueProperty)
-                _vrmStage.Runtime.TargetTurnYawDegrees = (float)yawSlider.Value;
+                _characterView.Controller.SetFacingYawDegrees((float)yawSlider.Value);
         };
 
-        // Shader presets.
         var styleRow = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 8, LineSpacing = 8 };
         styleRow.Children.Add(CreatePillButton("Pop-Art", () => ApplyStyle(ToonShaderStyle.CreatePopArtAnime(), SynthCue.TabSwitch)));
         styleRow.Children.Add(CreatePillButton("Classic Cel", () => ApplyStyle(ToonShaderStyle.CreateClassicCel(), SynthCue.TabSwitch)));
         styleRow.Children.Add(CreatePillButton("Hologram", () => ApplyStyle(ToonShaderStyle.CreateHologramCyber(), SynthCue.TabSwitch)));
 
-        // Stage mood presets.
-        var moodRow = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 6, LineSpacing = 6 };
-        foreach (var mood in Enum.GetValues<StageMood>())
+        var frameRow = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 6, LineSpacing = 6 };
+        frameRow.Children.Add(CreatePillButton("FullBody", () => { _characterView.AutoFrame(AvatarFramingMode.FullBody, _petOnlyMode ? 0f : 0.45f); _audio.Play(SynthCue.Click); }));
+        frameRow.Children.Add(CreatePillButton("UpperBody", () => { _characterView.AutoFrame(AvatarFramingMode.UpperBody, _petOnlyMode ? 0f : 0.45f); _audio.Play(SynthCue.Click); }));
+        frameRow.Children.Add(CreatePillButton("Bust", () => { _characterView.AutoFrame(AvatarFramingMode.Bust, _petOnlyMode ? 0f : 0.45f); _audio.Play(SynthCue.Click); }));
+        frameRow.Children.Add(CreatePillButton("Pure Pet Mode", () =>
         {
-            var captured = mood;
-            moodRow.Children.Add(CreatePillButton(mood.ToString(), () =>
-            {
-                _stageBackdrop.Mood = captured;
-                _stageBackdrop.ExternalPulse = 1f;
-                _audio.Play(SynthCue.StepAdvance);
-            }));
-        }
+            _petOnlyMode = !_petOnlyMode;
+            _stageBackdrop.IsVisible = !_petOnlyMode;
+            _eqBar.IsVisible = !_petOnlyMode;
+            _characterView.AutoFrame(_petOnlyMode ? AvatarFramingMode.FullBody : AvatarFramingMode.UpperBody, _petOnlyMode ? 0f : 0.45f);
+            _audio.Play(SynthCue.StepAdvance);
+        }));
 
-        // Foundation capability triggers (IK target probe, 2D fallback toggle, load .vrm).
         _ikProbeButton = CreatePillButton("IK Reach Target", () => { });
         _ikProbeButton.Click += (_, _) =>
         {
             _ikPinned = !_ikPinned;
             if (_ikPinned)
             {
-                _vrmStage.ReachControl(ArmSide.Left, _ikProbeButton, 1f);
+                _characterView.ReachControl(ArmSide.Left, _ikProbeButton, 1f);
                 _ikProbeButton.Content = "Release IK";
                 _audio.Play(SynthCue.ModulePulse, 3);
             }
             else
             {
-                _vrmStage.ReleaseArm(ArmSide.Left);
+                _characterView.ReleaseArm(ArmSide.Left);
                 _ikProbeButton.Content = "IK Reach Target";
                 _audio.Play(SynthCue.Click);
             }
         };
 
-        var fallbackBtn = CreatePillButton("Toggle 2D Fallback", () =>
+        var speakBtn = CreatePillButton("Bot LipSync", () =>
         {
-            _vrmStage.Force2DFallback = !_vrmStage.Force2DFallback;
+            _characterView.Controller.TriggerMoodReaction(CharacterMood.Happy, 2.0f);
+            _characterView.Controller.FeedSpeechText("こんにちは、FuFuVrm 角色基础架构已就绪！");
+            _audio.Play(SynthCue.ModulePulse, 5);
+        });
+
+        var impulseBtn = CreatePillButton("Drag Impulse", () =>
+        {
+            _characterView.Controller.ApplyPhysicsImpulse(new Vector3(9.5f, 1.5f, 0f));
             _audio.Play(SynthCue.Click);
         });
 
-        var loadVrmBtn = CreatePillButton("Load .vrm", async () =>
+        var fallbackBtn = CreatePillButton("2D Fallback", () =>
+        {
+            _characterView.Force2DFallback = !_characterView.Force2DFallback;
+            _audio.Play(SynthCue.Click);
+        });
+
+        var loadVrmBtn = CreatePillButton("Load .vrm/.json", async () =>
         {
             var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = "Select VRM / GLB Model",
+                Title = "Select VRM / GLB / Character Manifest",
                 AllowMultiple = false,
-                FileTypeFilter = [new FilePickerFileType("VRM / GLB") { Patterns = ["*.vrm", "*.glb"] }]
+                FileTypeFilter = [new FilePickerFileType("VRM / GLB / Manifest") { Patterns = ["*.vrm", "*.glb", "*.json"] }]
             });
             if (files.Count > 0 && files[0].TryGetLocalPath() is { } localPath)
             {
-                _vrmStage.LoadAvatarFromFile(localPath);
+                if (localPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    _characterView.LoadFromManifest(localPath);
+                else
+                    _characterView.LoadAvatarFromFile(localPath);
+                _characterView.AutoFrame(AvatarFramingMode.UpperBody, _petOnlyMode ? 0f : 0.45f);
                 _audio.Play(SynthCue.EncoreChord);
             }
         });
@@ -185,13 +226,13 @@ internal sealed class PreviewWindow : Window
             Orientation = Orientation.Horizontal,
             ItemSpacing = 8,
             LineSpacing = 8,
-            Children = { _ikProbeButton, fallbackBtn, loadVrmBtn }
+            Children = { _ikProbeButton, speakBtn, impulseBtn, fallbackBtn, loadVrmBtn }
         };
 
         var rightColumn = new StackPanel
         {
-            Spacing = 12,
-            Margin = new Thickness(0, 56, 62, 52),
+            Spacing = 11,
+            Margin = new Thickness(0, 54, 62, 50),
             VerticalAlignment = VerticalAlignment.Stretch,
             Children =
             {
@@ -200,8 +241,9 @@ internal sealed class PreviewWindow : Window
                 _eqBar,
                 BuildRow("YAW", yawSlider),
                 BuildRow("SHADER", styleRow),
-                BuildRow("MOOD", moodRow),
+                BuildRow("FRAMING / HOST MODE", frameRow),
                 actionRow,
+                _hitText,
                 _diagText
             }
         };
@@ -213,20 +255,19 @@ internal sealed class PreviewWindow : Window
         Grid.SetColumn(rightColumn, 1);
         layout.Children.Add(rightColumn);
 
-        // Layer order: transparent pixel-neon stage backdrop -> full-bounds 3D VRM layer (allows twin-tail overflow) -> interactive right panel.
         var root = new Grid();
         root.Children.Add(_stageBackdrop);
-        root.Children.Add(_vrmStage);
+        root.Children.Add(_characterView);
         root.Children.Add(layout);
 
         root.PointerPressed += (_, e) =>
         {
-            if (e.GetCurrentPoint(this).Properties.IsLeftButtonPressed && e.Source == root || e.Source == _vrmStage)
+            if (e.GetCurrentPoint(this).Properties.IsLeftButtonPressed && (e.Source == root || e.Source == _characterView))
                 BeginMoveDrag(e);
         };
         root.PointerMoved += (_, e) =>
         {
-            _vrmStage.UpdatePointerGaze(e.GetPosition(_vrmStage));
+            _characterView.UpdatePointerGaze(e.GetPosition(_characterView));
         };
 
         Content = root;
@@ -234,7 +275,7 @@ internal sealed class PreviewWindow : Window
 
     private void ApplyStyle(ToonShaderStyle style, SynthCue cue)
     {
-        _vrmStage.ShaderStyle = style;
+        _characterView.ShaderStyle = style;
         _audio.Play(cue);
     }
 
@@ -273,7 +314,7 @@ internal sealed class PreviewWindow : Window
         var btn = new Button
         {
             Content = label,
-            Padding = new Thickness(11, 5),
+            Padding = new Thickness(10, 5),
             FontFamily = new FontFamily("Consolas, Cascadia Mono, monospace"),
             FontSize = 12,
             Foreground = Brushes.White,

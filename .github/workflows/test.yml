@@ -19,3 +19,4 @@ jobs:
       - run: dotnet run --project samples/FuFuVrm.Preview --no-build -c Release -- --selftest-headless
       - run: dotnet pack src/FuFuVrm --no-build -c Release -o artifacts
       - run: dotnet pack src/FuFuVrm.Avalonia --no-build -c Release -o artifacts
+      - run: dotnet pack src/FuFuVrm.Stage --no-build -c Release -o artifacts

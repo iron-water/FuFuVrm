@@ -2,11 +2,12 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
-    <Description>Standalone transparent frameless preview sandbox for FuFuVrm rendering, shaders, physics, and 2D fallback verification.</Description>
+    <Description>Standalone transparent frameless preview sandbox for FuFuVrm character infrastructure (both pure desktop-pet mode and pixel-neon stage mode).</Description>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\FuFuVrm\FuFuVrm.csproj" />
     <ProjectReference Include="..\..\src\FuFuVrm.Avalonia\FuFuVrm.Avalonia.csproj" />
+    <ProjectReference Include="..\..\src\FuFuVrm.Stage\FuFuVrm.Stage.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="12.1.3" />

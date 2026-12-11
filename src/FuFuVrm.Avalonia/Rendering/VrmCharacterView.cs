@@ -14,25 +14,29 @@ using Avalonia.Threading;
 namespace FuFuVrm.Avalonia;
 
 /// <summary>
-/// Reusable Avalonia 12 3D VRM avatar stage control powered by native <see cref="OpenGlControlBase"/>
-/// with automatic 2D Skia fallback when hardware OpenGL/ANGLE is unavailable or software mode is requested.
-/// Designed for cross-project reuse (Fufucode installer, FuFu, desktop companions, onboarding).
+/// Pure, host-agnostic Avalonia 12 3D VRM character host control built for desktop pets (e.g. FUFU),
+/// interactive AI bots, launchers, and installers.
+/// Provides native OpenGL NPR cel/pop-art rendering with automatic 2D Skia fallback, microsecond
+/// part-aware hit-testing for transparent click-through windows, auto framing, and resident power throttling.
 /// </summary>
-public sealed class VrmStageControl : Panel
+public sealed class VrmCharacterView : Panel
 {
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly GlViewport _glViewport;
     private readonly Fallback2DViewport _fallbackViewport;
     private double _lastTimestamp;
+    private double _lastRenderTimestamp;
     private bool _glAvailable;
     private bool _glInitAttempted;
     private bool _force2DFallback;
+    private bool _isPaused;
+    private int _targetFps = 60;
     private DispatcherTimer? _fallbackTimer;
     private string _diagnostics = "Initializing...";
 
-    public VrmStageControl()
+    public VrmCharacterView()
     {
-        Runtime = new AvatarRuntime(ProceduralAvatarBuilder.CreateCyberIdolTestAvatar());
+        Controller = new CharacterController(ProceduralAvatarBuilder.CreateCyberIdolTestAvatar());
         ClipToBounds = false;
         Background = Brushes.Transparent;
 
@@ -42,12 +46,44 @@ public sealed class VrmStageControl : Panel
         Children.Add(_fallbackViewport);
     }
 
-    public AvatarRuntime Runtime { get; private set; }
+    public CharacterController Controller { get; private set; }
+    public AvatarRuntime Runtime => Controller.Runtime;
     public StageCamera Camera { get; } = new();
     public ToonShaderStyle ShaderStyle { get; set; } = ToonShaderStyle.CreatePopArtAnime();
 
-    /// <summary>When true, moving the pointer over the stage smoothly updates LookAt eye/head gaze.</summary>
+    /// <summary>When true, moving the pointer over the control smoothly updates eye/head LookAt gaze.</summary>
     public bool TrackPointerWithLookAt { get; set; } = true;
+
+    /// <summary>Automatically pauses simulation & GPU redraw when the control is hidden or detached.</summary>
+    public bool PauseWhenHidden { get; set; } = true;
+
+    /// <summary>Optional target frame-rate cap (1..120) so resident desktop pets can drop to 24–30fps while resting.</summary>
+    public int TargetFps
+    {
+        get => _targetFps;
+        set
+        {
+            _targetFps = Math.Clamp(value, 1, 120);
+            if (_fallbackTimer is not null)
+                _fallbackTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(8, 1000.0 / _targetFps));
+        }
+    }
+
+    public bool IsPaused
+    {
+        get => _isPaused;
+        set
+        {
+            if (_isPaused == value) return;
+            _isPaused = value;
+            if (!_isPaused)
+            {
+                _lastTimestamp = _clock.Elapsed.TotalSeconds;
+                RequestRedraw();
+            }
+            SyncViewportMode();
+        }
+    }
 
     /// <summary>Forces the lightweight 2D Skia fallback path (e.g., for software-rendering or reduced-motion profiles).</summary>
     public bool Force2DFallback
@@ -69,21 +105,66 @@ public sealed class VrmStageControl : Panel
         : _glAvailable ? _diagnostics : $"2D Skia Fallback ({_diagnostics})";
 
     public event Action<string>? DiagnosticsChanged;
-    public event Action<AvatarRuntime>? AvatarLoaded;
+    public event Action<CharacterController>? CharacterLoaded;
+    public event Action<CharacterHitResult>? PartClicked;
 
-    public void LoadAvatar(VrmDocument document)
+    public void LoadController(CharacterController controller)
     {
-        ArgumentNullException.ThrowIfNull(document);
-        Runtime = new AvatarRuntime(document);
-        AvatarLoaded?.Invoke(Runtime);
+        ArgumentNullException.ThrowIfNull(controller);
+        Controller = controller;
+        CharacterLoaded?.Invoke(Controller);
         RequestRedraw();
     }
+
+    public void LoadAvatar(VrmDocument document) =>
+        LoadController(new CharacterController(document));
 
     public void LoadAvatarFromFile(string vrmPath) =>
         LoadAvatar(VrmLoader.LoadFromFile(vrmPath));
 
+    public void LoadFromManifest(string manifestPath) =>
+        LoadController(CharacterController.LoadFromManifest(manifestPath));
+
     public void LoadProceduralPlaceholder() =>
         LoadAvatar(ProceduralAvatarBuilder.CreateCyberIdolTestAvatar());
+
+    public void AutoFrame(AvatarFramingMode mode = AvatarFramingMode.FullBody, float horizontalOffset = 0f)
+    {
+        var aspect = Bounds.Width > 1 && Bounds.Height > 1 ? (float)(Bounds.Width / Bounds.Height) : 1f;
+        Camera.AutoFrame(Runtime.Pose, mode, horizontalOffset, aspect);
+        RequestRedraw();
+    }
+
+    /// <summary>
+    /// Microsecond skeleton-ray hit-test returning whether a client point (DIP) hits the character solid body.
+    /// Designed to wire directly into desktop-pet Win32 WM_NCHITTEST transparent click-through handlers.
+    /// </summary>
+    public bool HitTestCharacter(Point clientPoint, double scale = 1.0) =>
+        HitTestPart(clientPoint, scale).Hit;
+
+    /// <summary>
+    /// Returns the exact hit body region (<see cref="CharacterHitPart"/>) and 3D world intersection point.
+    /// </summary>
+    public CharacterHitResult HitTestPart(Point clientPoint, double scale = 1.0)
+    {
+        var safeScale = Math.Max(0.1, scale);
+        var w = Bounds.Width > 1 ? Bounds.Width : Width;
+        var h = Bounds.Height > 1 ? Bounds.Height : Height;
+        if (double.IsNaN(w) || double.IsNaN(h) || w <= 1 || h <= 1)
+            return CharacterHitResult.Miss;
+
+        var localX = clientPoint.X / safeScale;
+        var localY = clientPoint.Y / safeScale;
+        if (localX < 0 || localY < 0 || localX > w || localY > h)
+            return CharacterHitResult.Miss;
+
+        var (ndcX, ndcY) = StageCamera.ScreenToNdc(localX, localY, w, h);
+        var vp = Camera.CreateViewProjection((float)(w / h));
+        if (!VrmMath.TryUnprojectRay(ndcX, ndcY, vp, out var origin, out var dir))
+            return CharacterHitResult.Miss;
+
+        return CharacterHitTester.HitTestRay(Runtime.Pose, origin, dir);
+    }
 
     /// <summary>
     /// Projects the center of any Avalonia <see cref="Control"/> in the same visual tree into
@@ -102,9 +183,6 @@ public sealed class VrmStageControl : Panel
         return TryProjectViewportPointToWorld(mapped.Value, out worldPoint, planeZOffset);
     }
 
-    /// <summary>
-    /// Projects a point in this control's coordinate space onto the character's interaction plane.
-    /// </summary>
     public bool TryProjectViewportPointToWorld(Point point, out Vector3 worldPoint, float planeZOffset = 0.24f)
     {
         var anchor = Runtime.Pose.TryGetHumanoidWorldPosition(HumanoidBone.Chest, out var chest)
@@ -124,45 +202,35 @@ public sealed class VrmStageControl : Panel
             out worldPoint);
     }
 
-    /// <summary>
-    /// Smoothly reaches the specified humanoid arm toward an Avalonia control using 2-Bone IK.
-    /// </summary>
     public bool ReachControl(ArmSide side, Control targetControl, float weight = 1f, float planeZOffset = 0.24f)
     {
         if (!TryProjectControlToWorld(targetControl, out var worldTarget, planeZOffset))
             return false;
 
-        var arm = side == ArmSide.Left ? Runtime.LeftArmReach : Runtime.RightArmReach;
-        arm.SetTarget(worldTarget, weight);
+        Controller.SetArmReach(side, worldTarget, weight);
         return true;
     }
 
-    public void ReachWorldPoint(ArmSide side, Vector3 worldPoint, float weight = 1f)
-    {
-        var arm = side == ArmSide.Left ? Runtime.LeftArmReach : Runtime.RightArmReach;
-        arm.SetTarget(worldPoint, weight);
-    }
+    public void ReachWorldPoint(ArmSide side, Vector3 worldPoint, float weight = 1f) =>
+        Controller.SetArmReach(side, worldPoint, weight);
 
-    public void ReleaseArm(ArmSide side)
-    {
-        var arm = side == ArmSide.Left ? Runtime.LeftArmReach : Runtime.RightArmReach;
-        arm.Release();
-    }
+    public void ReleaseArm(ArmSide side) =>
+        Controller.ReleaseArm(side);
 
-    public void UpdatePointerGaze(Point pointInStage)
+    public void UpdatePointerGaze(Point pointInView)
     {
         if (!TrackPointerWithLookAt || Bounds.Width <= 1 || Bounds.Height <= 1)
             return;
 
-        if (TryProjectViewportPointToWorld(pointInStage, out var worldTarget, planeZOffset: 0.75f))
+        if (TryProjectViewportPointToWorld(pointInView, out var worldTarget, planeZOffset: 0.75f))
         {
-            Runtime.LookAt.SetWorldTarget(Runtime.Pose, worldTarget);
+            Controller.LookAtWorld(worldTarget);
         }
         else
         {
-            var nx = (float)((pointInStage.X / Bounds.Width) * 2.0 - 1.0);
-            var ny = (float)(1.0 - (pointInStage.Y / Bounds.Height) * 2.0);
-            Runtime.LookAt.SetNormalizedTarget(nx, ny, Runtime.Document.LookAt);
+            var nx = (float)((pointInView.X / Bounds.Width) * 2.0 - 1.0);
+            var ny = (float)(1.0 - (pointInView.Y / Bounds.Height) * 2.0);
+            Controller.LookAtNormalized(nx, ny);
         }
     }
 
@@ -189,16 +257,42 @@ public sealed class VrmStageControl : Panel
     {
         base.OnPointerExited(e);
         if (TrackPointerWithLookAt)
-            Runtime.LookAt.Reset();
+            Controller.ClearLookAt();
+    }
+
+    protected override void OnPointerPressed(PointerPressedEventArgs e)
+    {
+        base.OnPointerPressed(e);
+        if (e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        {
+            var hit = HitTestPart(e.GetPosition(this));
+            if (hit.Hit)
+                PartClicked?.Invoke(hit);
+        }
+    }
+
+    internal bool ShouldSkipFrame()
+    {
+        if (_isPaused || (PauseWhenHidden && !IsEffectivelyVisible))
+            return true;
+
+        var minInterval = 1.0 / Math.Max(1, _targetFps);
+        var now = _clock.Elapsed.TotalSeconds;
+        if (_targetFps < 60 && (now - _lastRenderTimestamp) < minInterval * 0.92)
+            return true;
+
+        _lastRenderTimestamp = now;
+        return false;
     }
 
     internal void StepSimulation()
     {
+        if (_isPaused) return;
         var now = _clock.Elapsed.TotalSeconds;
         var dt = (float)(now - _lastTimestamp);
         _lastTimestamp = now;
         if (dt > 0f)
-            Runtime.Step(dt);
+            Controller.Step(dt);
     }
 
     internal void ReportGlState(bool available, string diagnostics)
@@ -227,12 +321,16 @@ public sealed class VrmStageControl : Panel
         _glViewport.IsVisible = !use2D;
         _fallbackViewport.IsVisible = use2D;
 
-        if (use2D && VisualRoot is not null)
+        if (use2D && !_isPaused && VisualRoot is not null)
         {
             if (_fallbackTimer is null)
             {
-                _fallbackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-                _fallbackTimer.Tick += (_, _) => _fallbackViewport.InvalidateVisual();
+                _fallbackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Math.Max(8, 1000.0 / _targetFps)) };
+                _fallbackTimer.Tick += (_, _) =>
+                {
+                    if (!PauseWhenHidden || IsEffectivelyVisible)
+                        _fallbackViewport.InvalidateVisual();
+                };
             }
             if (!_fallbackTimer.IsEnabled)
                 _fallbackTimer.Start();
@@ -241,7 +339,7 @@ public sealed class VrmStageControl : Panel
         else
         {
             StopFallbackTicker();
-            if (_glAvailable && !_force2DFallback)
+            if (_glAvailable && !_force2DFallback && !_isPaused)
                 _glViewport.RequestNextFrameRendering();
         }
     }
@@ -252,7 +350,7 @@ public sealed class VrmStageControl : Panel
             _fallbackTimer.Stop();
     }
 
-    private sealed class GlViewport(VrmStageControl owner) : OpenGlControlBase
+    private sealed class GlViewport(VrmCharacterView owner) : OpenGlControlBase
     {
         private GlAvatarRenderer? _renderer;
 
@@ -292,27 +390,31 @@ public sealed class VrmStageControl : Panel
             if (owner.IsUsing2DFallback || _renderer is null)
                 return;
 
-            owner.StepSimulation();
-
-            var scaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
-            var pixelW = Math.Max(1, (int)Math.Round(Bounds.Width * scaling));
-            var pixelH = Math.Max(1, (int)Math.Round(Bounds.Height * scaling));
-
-            try
+            if (!owner.ShouldSkipFrame())
             {
-                _renderer.Render(owner.Runtime, owner.Camera, owner.ShaderStyle, pixelW, pixelH);
-            }
-            catch (Exception ex)
-            {
-                owner.ReportGlState(false, $"OpenGL render error: {ex.Message}");
-                return;
+                owner.StepSimulation();
+
+                var scaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
+                var pixelW = Math.Max(1, (int)Math.Round(Bounds.Width * scaling));
+                var pixelH = Math.Max(1, (int)Math.Round(Bounds.Height * scaling));
+
+                try
+                {
+                    _renderer.Render(owner.Runtime, owner.Camera, owner.ShaderStyle, pixelW, pixelH);
+                }
+                catch (Exception ex)
+                {
+                    owner.ReportGlState(false, $"OpenGL render error: {ex.Message}");
+                    return;
+                }
             }
 
-            RequestNextFrameRendering();
+            if (!owner.IsPaused)
+                RequestNextFrameRendering();
         }
     }
 
-    private sealed class Fallback2DViewport(VrmStageControl owner) : Control
+    private sealed class Fallback2DViewport(VrmCharacterView owner) : Control
     {
         public override void Render(DrawingContext context)
         {

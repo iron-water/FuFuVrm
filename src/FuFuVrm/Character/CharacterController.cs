@@ -1,0 +1,168 @@
+using System.Numerics;
+
+namespace FuFuVrm;
+
+/// <summary>
+/// High-level, host-agnostic character facade consumed by desktop pets (e.g. FUFU),
+/// AI bots, launchers, or interactive installers without touching low-level rig internals.
+/// </summary>
+public interface ICharacterController
+{
+    AvatarRuntime Runtime { get; }
+    CharacterMotionMixer MotionMixer { get; }
+    ExpressionController Expressions { get; }
+    LipSyncController LipSync { get; }
+
+    void RegisterClipSlot(string slotName, VrmAnimationClip clip);
+    bool TryPlayBaseSlot(string slotName, float fadeSeconds = 0.25f, bool loop = true, float speed = 1f);
+    bool TryPlayOverlaySlot(string slotName, float fadeInSeconds = 0.12f, float fadeOutSeconds = 0.20f, float speed = 1f);
+
+    void SetBaseMood(CharacterMood mood);
+    void TriggerMoodReaction(CharacterMood mood, float durationSeconds = 1.6f);
+    void SetFacingYawDegrees(float yawDegrees, bool immediate = false);
+
+    void LookAtWorld(Vector3 worldTarget);
+    void LookAtNormalized(float normalizedX, float normalizedY);
+    void ClearLookAt();
+
+    void SetArmReach(ArmSide side, Vector3 worldTarget, float weight = 1f, Vector3? poleHintWorld = null);
+    void ReleaseArm(ArmSide side);
+
+    /// <summary>Feeds streaming bot reply text to drive real-time lip-sync visemes.</summary>
+    void FeedSpeechText(ReadOnlySpan<char> textChunk);
+    /// <summary>Feeds live TTS audio samples or normalized envelope for lip-sync.</summary>
+    void PushSpeechAudio(ReadOnlySpan<float> pcmSamples, float gain = 3.2f);
+    void SetSpeechAmplitude(float amplitude);
+    void StopSpeech();
+
+    /// <summary>Injects world-space movement velocity or drag impulse into SpringBone inertia (e.g. dragging desktop pet).</summary>
+    void SetMovementVelocity(Vector3 velocity);
+    void ApplyPhysicsImpulse(Vector3 impulse);
+
+    void Step(float deltaSeconds);
+}
+
+/// <summary>
+/// Default implementation of <see cref="ICharacterController"/> unifying <see cref="AvatarRuntime"/>,
+/// <see cref="CharacterMotionMixer"/>, <see cref="ExpressionController"/>, and <see cref="LipSyncController"/>.
+/// </summary>
+public sealed class CharacterController : ICharacterController
+{
+    private readonly Dictionary<string, VrmAnimationClip> _clipSlots = new(StringComparer.OrdinalIgnoreCase);
+
+    public CharacterController(VrmDocument document)
+    {
+        Runtime = new AvatarRuntime(document);
+        MotionMixer = new CharacterMotionMixer();
+        Expressions = new ExpressionController();
+        LipSync = new LipSyncController();
+
+        // Register embedded glTF/VRM clips by name automatically.
+        foreach (var clip in document.Animations)
+            _clipSlots[clip.Name] = clip;
+
+        // Wire layered mixer + expression stack + lip-sync into AvatarRuntime's simulation loop.
+        Runtime.AttachSubsystems(MotionMixer, Expressions, LipSync);
+    }
+
+    public AvatarRuntime Runtime { get; }
+    public CharacterMotionMixer MotionMixer { get; }
+    public ExpressionController Expressions { get; }
+    public LipSyncController LipSync { get; }
+
+    public IReadOnlyDictionary<string, VrmAnimationClip> RegisteredSlots => _clipSlots;
+
+    public static CharacterController LoadFromManifest(string manifestPath)
+    {
+        var fullManifestPath = Path.GetFullPath(manifestPath);
+        var dir = Path.GetDirectoryName(fullManifestPath) ?? Environment.CurrentDirectory;
+        var manifest = CharacterAssetManifest.LoadFromFile(fullManifestPath);
+        var modelFile = manifest.ResolveRelativePath(dir, manifest.ModelPath);
+
+        var doc = !string.IsNullOrWhiteSpace(modelFile) && File.Exists(modelFile)
+            ? VrmLoader.LoadFromFile(modelFile)
+            : ProceduralAvatarBuilder.CreateCyberIdolTestAvatar();
+
+        var controller = new CharacterController(doc);
+        controller.Runtime.Pose.RootScale = Math.Clamp(manifest.Scale, 0.05f, 10f);
+        controller.SetFacingYawDegrees(manifest.DefaultYawDegrees, immediate: true);
+        controller.Expressions.SetAliases(manifest.ExpressionAliases);
+
+        foreach (var (slot, relPath) in manifest.AnimationSlots)
+        {
+            var clipPath = manifest.ResolveRelativePath(dir, relPath);
+            if (!File.Exists(clipPath)) continue;
+            var clips = VrmLoader.LoadAnimationsFromFile(clipPath);
+            if (clips.Count > 0)
+                controller.RegisterClipSlot(slot, clips[0]);
+        }
+
+        return controller;
+    }
+
+    public void RegisterClipSlot(string slotName, VrmAnimationClip clip)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(slotName);
+        ArgumentNullException.ThrowIfNull(clip);
+        _clipSlots[slotName] = clip;
+    }
+
+    public bool TryPlayBaseSlot(string slotName, float fadeSeconds = 0.25f, bool loop = true, float speed = 1f)
+    {
+        if (!_clipSlots.TryGetValue(slotName, out var clip)) return false;
+        MotionMixer.CrossFadeBase(clip, fadeSeconds, loop, speed);
+        return true;
+    }
+
+    public bool TryPlayOverlaySlot(string slotName, float fadeInSeconds = 0.12f, float fadeOutSeconds = 0.20f, float speed = 1f)
+    {
+        if (!_clipSlots.TryGetValue(slotName, out var clip)) return false;
+        MotionMixer.PlayOverlayOneShot(clip, fadeInSeconds, fadeOutSeconds, speed);
+        return true;
+    }
+
+    public void SetBaseMood(CharacterMood mood) => Expressions.SetBaseMood(mood);
+
+    public void TriggerMoodReaction(CharacterMood mood, float durationSeconds = 1.6f) =>
+        Expressions.TriggerTransientMood(mood, durationSeconds);
+
+    public void SetFacingYawDegrees(float yawDegrees, bool immediate = false)
+    {
+        if (immediate) Runtime.SetTurnYawDegreesImmediate(yawDegrees);
+        else Runtime.TargetTurnYawDegrees = yawDegrees;
+    }
+
+    public void LookAtWorld(Vector3 worldTarget) => Runtime.LookAt.SetWorldTarget(Runtime.Pose, worldTarget);
+
+    public void LookAtNormalized(float normalizedX, float normalizedY) =>
+        Runtime.LookAt.SetNormalizedTarget(normalizedX, normalizedY, Runtime.Document.LookAt);
+
+    public void ClearLookAt() => Runtime.LookAt.Reset();
+
+    public void SetArmReach(ArmSide side, Vector3 worldTarget, float weight = 1f, Vector3? poleHintWorld = null)
+    {
+        var arm = side == ArmSide.Left ? Runtime.LeftArmReach : Runtime.RightArmReach;
+        arm.SetTarget(worldTarget, weight, poleHintWorld);
+    }
+
+    public void ReleaseArm(ArmSide side)
+    {
+        var arm = side == ArmSide.Left ? Runtime.LeftArmReach : Runtime.RightArmReach;
+        arm.Release();
+    }
+
+    public void FeedSpeechText(ReadOnlySpan<char> textChunk) => LipSync.FeedTextChunk(textChunk);
+
+    public void PushSpeechAudio(ReadOnlySpan<float> pcmSamples, float gain = 3.2f) =>
+        LipSync.PushAudioSamples(pcmSamples, gain);
+
+    public void SetSpeechAmplitude(float amplitude) => LipSync.SetAudioAmplitude(amplitude);
+
+    public void StopSpeech() => LipSync.StopSpeaking();
+
+    public void SetMovementVelocity(Vector3 velocity) => Runtime.ExternalVelocity = velocity;
+
+    public void ApplyPhysicsImpulse(Vector3 impulse) => Runtime.ApplySpringImpulse(impulse);
+
+    public void Step(float deltaSeconds) => Runtime.Step(deltaSeconds);
+}

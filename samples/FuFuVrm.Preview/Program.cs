@@ -2,6 +2,7 @@ using System.Numerics;
 using Avalonia;
 using FuFuVrm;
 using FuFuVrm.Avalonia;
+using FuFuVrm.Stage;
 using SkiaSharp;
 
 namespace FuFuVrm.Preview;
@@ -31,22 +32,26 @@ internal static class Program
     private static int RunHeadlessSmokeTest()
     {
         var doc = ProceduralAvatarBuilder.CreateCyberIdolTestAvatar();
-        var runtime = new AvatarRuntime(doc);
-        runtime.TargetTurnYawDegrees = 35f;
-        runtime.LookAt.SetNormalizedTarget(0.5f, 0.2f, doc.LookAt);
-        runtime.LeftArmReach.SetTarget(new Vector3(0.42f, 1.18f, 0.36f), 1f);
+        var controller = new CharacterController(doc);
+        controller.SetFacingYawDegrees(30f);
+        controller.SetBaseMood(CharacterMood.Happy);
+        controller.FeedSpeechText("Hello FUFU!");
+        controller.LookAtNormalized(0.4f, 0.15f);
+        controller.SetArmReach(ArmSide.Left, new Vector3(0.42f, 1.18f, 0.36f), 1f);
+        controller.ApplyPhysicsImpulse(new Vector3(4f, 0f, 0f));
 
         for (var i = 0; i < 30; i++)
-            runtime.Step(1f / 60f);
+            controller.Step(1f / 60f);
 
         var camera = new StageCamera();
+        camera.AutoFrame(controller.Runtime.Pose, AvatarFramingMode.FullBody, aspect: 640f / 360f);
         var style = ToonShaderStyle.CreatePopArtAnime();
 
         using var surface = SKSurface.Create(new SKImageInfo(640, 360, SKColorType.Rgba8888, SKAlphaType.Premul));
         if (surface is null) return 2;
 
         surface.Canvas.Clear(SKColors.Transparent);
-        Fallback2DAvatarPainter.Draw(surface.Canvas, runtime, camera, style, 640, 360);
+        Fallback2DAvatarPainter.Draw(surface.Canvas, controller.Runtime, camera, style, 640, 360);
 
         using var snapshot = surface.Snapshot();
         using var bmp = SKBitmap.FromImage(snapshot);
@@ -74,8 +79,8 @@ internal static class Program
         }
 
         Console.WriteLine(
-            $"FuFuVrm headless smoke OK: nodes={doc.Nodes.Count}, chains={runtime.SpringBones.ChainCount}, " +
-            $"skslAurora={PixelNeonStageCanvas.CanCompileAuroraShader()}, visibleSamples={nonTransparentPixels}, wavBytes={wav.Length}");
+            $"FuFuVrm headless smoke OK: nodes={doc.Nodes.Count}, chains={controller.Runtime.SpringBones.ChainCount}, " +
+            $"lipOpen={controller.LipSync.CurrentOpenness:F2}, skslAurora={PixelNeonStageCanvas.CanCompileAuroraShader()}, visibleSamples={nonTransparentPixels}, wavBytes={wav.Length}");
         return 0;
     }
 }

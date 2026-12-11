@@ -8,7 +8,7 @@ using Avalonia.Skia;
 using Avalonia.Threading;
 using SkiaSharp;
 
-namespace FuFuVrm.Avalonia;
+namespace FuFuVrm.Stage;
 
 /// <summary>
 /// 100% pure-code Skia + SkSL pixel-stepped cyber-neon frameless stage backdrop inspired by
@@ -435,3 +435,4 @@ public sealed class PixelNeonStageCanvas : Control
         }
     }
 }
+

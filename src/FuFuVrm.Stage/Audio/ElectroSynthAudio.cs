@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
-namespace FuFuVrm.Avalonia;
+namespace FuFuVrm.Stage;
 
 public enum SynthCue
 {
@@ -177,3 +177,4 @@ public sealed class ElectroSynthAudio
     [DllImport("winmm.dll", ExactSpelling = true)]
     private static extern bool PlaySoundW(IntPtr pszSound, IntPtr hmod, uint fdwSound);
 }
+

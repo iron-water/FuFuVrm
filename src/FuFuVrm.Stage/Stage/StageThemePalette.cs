@@ -1,6 +1,6 @@
 using SkiaSharp;
 
-namespace FuFuVrm.Avalonia;
+namespace FuFuVrm.Stage;
 
 public enum StageMood
 {
@@ -114,3 +114,4 @@ public readonly record struct StageThemePalette(
         (byte)Math.Clamp(a.Blue + (b.Blue - a.Blue) * t, 0f, 255f),
         (byte)Math.Clamp(a.Alpha + (b.Alpha - a.Alpha) * t, 0f, 255f));
 }
+

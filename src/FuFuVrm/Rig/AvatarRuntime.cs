@@ -16,6 +16,10 @@ public sealed class AvatarRuntime
     private float _blinkTimer = -1f;
     private float _targetYawOffsetRadians;
     private float _currentYawOffsetRadians;
+    private Vector3 _transientImpulse;
+    private CharacterMotionMixer? _motionMixer;
+    private ExpressionController? _expressions;
+    private LipSyncController? _lipSync;
 
     public AvatarRuntime(VrmDocument document)
     {
@@ -41,6 +45,12 @@ public sealed class AvatarRuntime
     /// <summary>Optional ambient wind applied to SpringBone chains (hair, ribbon, tie).</summary>
     public Vector3 AmbientWind { get; set; } = new(0.65f, 0.12f, -0.25f);
 
+    /// <summary>
+    /// Host movement velocity (e.g., desktop pet walking or being dragged across screen).
+    /// Produces opposing aerodynamic drag on SpringBone chains so hair trails naturally behind motion.
+    /// </summary>
+    public Vector3 ExternalVelocity { get; set; }
+
     /// <summary>Enables subtle sinusoidal chest breathing motion.</summary>
     public bool EnableSubtleBreathing { get; set; } = true;
 
@@ -60,6 +70,18 @@ public sealed class AvatarRuntime
     public float CurrentTurnYawDegrees => _currentYawOffsetRadians * VrmMath.RadToDeg;
 
     public float ElapsedSeconds => _elapsed;
+
+    public void AttachSubsystems(
+        CharacterMotionMixer? motionMixer,
+        ExpressionController? expressions,
+        LipSyncController? lipSync)
+    {
+        _motionMixer = motionMixer;
+        _expressions = expressions;
+        _lipSync = lipSync;
+    }
+
+    public void ApplySpringImpulse(Vector3 impulse) => _transientImpulse += impulse;
 
     public void PlayClip(VrmAnimationClip? clip, bool loop = true, float speed = 1f)
     {
@@ -90,9 +112,13 @@ public sealed class AvatarRuntime
         _currentYawOffsetRadians += (_targetYawOffsetRadians - _currentYawOffsetRadians) * yawFactor;
         Pose.RootYawRadians = Document.DefaultForwardYawRadians + _currentYawOffsetRadians;
 
-        // 2. Start from rest pose and layer optional clip playback.
+        // 2. Start from rest pose and layer animation mixer (or direct single clip).
         Pose.ResetToRestPose();
-        if (ActiveClip is not null)
+        if (_motionMixer is not null)
+        {
+            _motionMixer.StepAndApply(Pose, dt);
+        }
+        else if (ActiveClip is not null)
         {
             _clipTime += dt * ClipPlaybackSpeed;
             AnimationSampler.SampleInto(Pose, ActiveClip, _clipTime, LoopActiveClip, blendWeight: 1f);
@@ -128,15 +154,29 @@ public sealed class AvatarRuntime
         if (RightArmReach.CurrentWeight > 0.001f)
             TwoBoneIkSolver.SolveArm(Pose, ArmSide.Right, RightArmReach.CurrentWorldPosition, RightArmReach.CurrentWeight, RightArmReach.PoleHintWorld);
 
-        // 7. SpringBone Verlet physics with gentle oscillating breeze.
+        // 7. SpringBone Verlet physics with oscillating breeze, movement trailing drag, and decaying impulses.
         var windPulse = new Vector3(
             AmbientWind.X * (0.75f + 0.45f * MathF.Sin(_elapsed * 1.9f)),
             AmbientWind.Y * MathF.Cos(_elapsed * 1.3f),
             AmbientWind.Z * (0.8f + 0.35f * MathF.Sin(_elapsed * 2.4f + 1.1f)));
-        SpringBones.Step(Pose, dt, windPulse);
+        var totalForce = windPulse - ExternalVelocity * 2.2f + _transientImpulse;
+        SpringBones.Step(Pose, dt, totalForce);
+        _transientImpulse *= MathF.Exp(-8.5f * dt);
+        if (_transientImpulse.LengthSquared() < 1e-4f) _transientImpulse = Vector3.Zero;
 
-        // 8. Natural periodic blink & morph weight resolution.
-        UpdateAutoBlink(dt);
+        // 8. Expressions, lip-sync & morph weight resolution.
+        if (_lipSync is not null)
+            _lipSync.Step(dt);
+
+        if (_expressions is not null)
+        {
+            _expressions.EnableAutoBlink = EnableAutoBlink;
+            _expressions.StepAndApply(Pose, dt, _lipSync);
+        }
+        else
+        {
+            UpdateAutoBlink(dt);
+        }
         Pose.ResolveMorphWeights();
     }
 

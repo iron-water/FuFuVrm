@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Text;
 using FuFuVrm;
 using FuFuVrm.Avalonia;
+using FuFuVrm.Stage;
 using SkiaSharp;
 
 var tests = new (string Name, Action Run)[]
@@ -16,7 +17,13 @@ var tests = new (string Name, Action Run)[]
     ("TwoBoneIk_ReachesTargetAndPreservesBoneLengths", TestTwoBoneIk),
     ("LookAt_RespectsRangeLimitsAndDamping", TestLookAt),
     ("ProceduralAvatar_AndFallback2DRender", TestProceduralAvatarAndFallback),
-    ("Shaders_DualDialect_SkslAndSynthAudio", TestShadersPaletteAndAudio)
+    ("Shaders_DualDialect_SkslAndSynthAudio", TestShadersPaletteAndAudio),
+    ("CharacterMotionMixer_BaseCrossfadeAndOverlayOneShot", TestCharacterMotionMixer),
+    ("ExpressionController_BaseTransientMoodAndAliasResolution", TestExpressionController),
+    ("LipSync_AudioRmsAndStreamingTextVisemes", TestLipSyncController),
+    ("CharacterHitTester_PartHitAndTransparentMiss", TestCharacterHitTester),
+    ("AutoFrame_FullBodyUpperBodyBustAndManifestRoundTrip", TestAutoFrameAndManifest),
+    ("CharacterController_MovementVelocityAndPhysicsImpulse", TestCharacterControllerInertia)
 };
 
 var failed = 0;
@@ -490,4 +497,206 @@ static void TestShadersPaletteAndAudio()
             peak = Math.Max(peak, Math.Abs(BinaryPrimitives.ReadInt16LittleEndian(wav.AsSpan(i, 2))));
         Assert(peak > 200, $"Synthesized audio waveform for {cue} is silent (peak={peak}).");
     }
+}
+
+static void TestCharacterMotionMixer()
+{
+    var doc = ProceduralAvatarBuilder.CreateCyberIdolTestAvatar();
+    Assert(doc.TryGetHumanoidNode(HumanoidBone.Head, out var headIdx), "Missing Head.");
+
+    VrmAnimationClip MakeHeadClip(string name, float yawRad, float duration)
+    {
+        var q = Quaternion.CreateFromAxisAngle(Vector3.UnitY, yawRad);
+        return new VrmAnimationClip
+        {
+            Name = name,
+            Duration = duration,
+            Channels =
+            [
+                new VrmAnimationChannel
+                {
+                    TargetNodeIndex = headIdx,
+                    TargetHumanoidBone = HumanoidBone.Head,
+                    Path = VrmAnimationPath.Rotation,
+                    InputTimes = [0f, duration],
+                    OutputValues = [q.X, q.Y, q.Z, q.W, q.X, q.Y, q.Z, q.W],
+                    ComponentStride = 4
+                }
+            ]
+        };
+    }
+
+    var pose = new AvatarPose(doc);
+    var mixer = new CharacterMotionMixer();
+    var clipA = MakeHeadClip("baseA", 0.0f, 1.0f);
+    var clipB = MakeHeadClip("baseB", 0.8f, 1.0f);
+    var overlay = MakeHeadClip("react", -0.6f, 0.4f);
+
+    mixer.CrossFadeBase(clipA, fadeDurationSeconds: 0f);
+    mixer.StepAndApply(pose, 0.1f);
+    mixer.CrossFadeBase(clipB, fadeDurationSeconds: 0.4f);
+
+    // Mid-crossfade must sit smoothly between A (0.0) and B (0.8).
+    pose.ResetToRestPose();
+    mixer.StepAndApply(pose, 0.2f);
+    var midDotB = MathF.Abs(Quaternion.Dot(pose.LocalRotations[headIdx], Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.8f)));
+    Assert(midDotB > 0.92f && midDotB < 0.9995f, $"Crossfade should blend smoothly mid-transition (dot={midDotB}).");
+
+    // Finish crossfade -> converges to clipB.
+    pose.ResetToRestPose();
+    mixer.StepAndApply(pose, 0.3f);
+    var endDotB = MathF.Abs(Quaternion.Dot(pose.LocalRotations[headIdx], Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.8f)));
+    Assert(endDotB > 0.999f, $"Crossfade did not converge to baseB (dot={endDotB}).");
+
+    // Play one-shot overlay -> overrides while active, then clears cleanly after duration.
+    mixer.PlayOverlayOneShot(overlay, fadeInSeconds: 0.05f, fadeOutSeconds: 0.05f);
+    Assert(mixer.IsPlayingOverlay, "Overlay should be active.");
+    pose.ResetToRestPose();
+    mixer.StepAndApply(pose, 0.2f);
+    var overlayDot = MathF.Abs(Quaternion.Dot(pose.LocalRotations[headIdx], Quaternion.CreateFromAxisAngle(Vector3.UnitY, -0.6f)));
+    Assert(overlayDot > 0.99f, $"Overlay did not take priority mid-clip (dot={overlayDot}).");
+
+    pose.ResetToRestPose();
+    mixer.StepAndApply(pose, 0.3f);
+    Assert(!mixer.IsPlayingOverlay, "One-shot overlay should terminate automatically after its duration.");
+}
+
+static void TestExpressionController()
+{
+    var doc = ProceduralAvatarBuilder.CreateCyberIdolTestAvatar();
+    var pose = new AvatarPose(doc);
+    var expr = new ExpressionController { EnableAutoBlink = false };
+    expr.SetAliases(new Dictionary<string, string> { ["smile"] = "happy" });
+
+    expr.SetBaseMood(CharacterMood.Neutral);
+    expr.TriggerTransientMood(CharacterMood.Happy, durationSeconds: 0.3f);
+
+    for (var i = 0; i < 12; i++)
+        expr.StepAndApply(pose, 1f / 60f);
+    Assert(expr.GetWeight("happy") > 0.55f, $"Transient Happy mood failed to rise ({expr.GetWeight("happy")}).");
+
+    // After transient expires, smoothly decays back toward Neutral.
+    for (var i = 0; i < 45; i++)
+        expr.StepAndApply(pose, 1f / 60f);
+    Assert(expr.EffectiveMood == CharacterMood.Neutral, "Transient mood should revert to base mood.");
+    Assert(expr.GetWeight("happy") < 0.08f, $"Happy weight did not decay after transient expiry ({expr.GetWeight("happy")}).");
+
+    // Verify custom alias manual override maps 'smile' -> 'happy'.
+    expr.SetManualOverride("smile", 0.9f);
+    for (var i = 0; i < 30; i++)
+        expr.StepAndApply(pose, 1f / 60f);
+    Assert(pose.GetExpressionWeight("happy") > 0.8f, "Expression alias did not resolve to 'happy'.");
+}
+
+static void TestLipSyncController()
+{
+    var lip = new LipSyncController();
+
+    // 1. Audio PCM RMS path.
+    var tone = new float[256];
+    for (var i = 0; i < tone.Length; i++) tone[i] = 0.5f * MathF.Sin(i * 0.2f);
+    lip.PushAudioSamples(tone);
+    for (var i = 0; i < 10; i++) lip.Step(1f / 60f);
+    Assert(lip.CurrentOpenness > 0.4f, $"Audio RMS failed to open mouth ({lip.CurrentOpenness}).");
+
+    lip.StopSpeaking();
+    for (var i = 0; i < 40; i++) lip.Step(1f / 60f);
+    Assert(lip.CurrentOpenness < 0.05f, $"Mouth failed to close after StopSpeaking ({lip.CurrentOpenness}).");
+
+    // 2. Streaming text viseme path (bot replies without audio).
+    lip.FeedTextChunk("你好，FUFU 桌宠！");
+    var peakOpen = 0f;
+    for (var i = 0; i < 30; i++)
+    {
+        lip.Step(1f / 60f);
+        peakOpen = MathF.Max(peakOpen, lip.CurrentOpenness);
+    }
+    Assert(peakOpen > 0.35f, $"Text-stream lip-sync failed to drive visemes (peak={peakOpen}).");
+}
+
+static void TestCharacterHitTester()
+{
+    var doc = ProceduralAvatarBuilder.CreateCyberIdolTestAvatar();
+    var pose = new AvatarPose(doc);
+    var cam = new StageCamera();
+    cam.AutoFrame(pose, AvatarFramingMode.FullBody, aspect: 1f);
+    var vp = cam.CreateViewProjection(1f);
+
+    // Ray through character head center must hit Face or Head.
+    Assert(pose.TryGetHumanoidWorldPosition(HumanoidBone.Head, out var headPos), "Missing Head.");
+    Assert(cam.TryProjectToScreen(headPos + new Vector3(0f, 0.05f, 0f), 400, 400, out var headScreen), "Head projection failed.");
+    var (nx, ny) = StageCamera.ScreenToNdc(headScreen.X, headScreen.Y, 400, 400);
+    Assert(VrmMath.TryUnprojectRay(nx, ny, vp, out var ro, out var rd), "Unproject head ray failed.");
+    var headHit = CharacterHitTester.HitTestRay(pose, ro, rd);
+    Assert(headHit.Hit && headHit.Part is CharacterHitPart.Head or CharacterHitPart.Face, $"Expected Head/Face hit, got {headHit.Part}.");
+
+    // Ray at far empty transparent corner must miss (enables desktop-pet click-through!).
+    var (mx, my) = StageCamera.ScreenToNdc(4, 4, 400, 400);
+    Assert(VrmMath.TryUnprojectRay(mx, my, vp, out var mro, out var mrd), "Unproject corner ray failed.");
+    var miss = CharacterHitTester.HitTestRay(pose, mro, mrd);
+    Assert(!miss.Hit && miss.Part == CharacterHitPart.None, $"Empty corner should miss for transparent click-through, got {miss.Part}.");
+}
+
+static void TestAutoFrameAndManifest()
+{
+    var doc = ProceduralAvatarBuilder.CreateCyberIdolTestAvatar();
+    var pose = new AvatarPose(doc);
+    var cam = new StageCamera();
+
+    cam.AutoFrame(pose, AvatarFramingMode.FullBody, aspect: 1f);
+    var fullDist = Vector3.Distance(cam.Eye, cam.Target);
+    cam.AutoFrame(pose, AvatarFramingMode.UpperBody, aspect: 1f);
+    var upperDist = Vector3.Distance(cam.Eye, cam.Target);
+    cam.AutoFrame(pose, AvatarFramingMode.Bust, aspect: 1f);
+    var bustDist = Vector3.Distance(cam.Eye, cam.Target);
+    Assert(fullDist > upperDist && upperDist > bustDist, $"Expected FullBody ({fullDist}) > UpperBody ({upperDist}) > Bust ({bustDist}).");
+
+    var manifest = new CharacterAssetManifest
+    {
+        Id = "miku-default",
+        DisplayName = "Miku",
+        ModelPath = "models/miku.vrm",
+        Scale = 1.05f,
+        DefaultYawDegrees = 10f,
+        DefaultFraming = AvatarFramingMode.FullBody,
+        AnimationSlots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["idle"] = "motions/idle.vrma",
+            ["walk"] = "motions/walk.vrma"
+        },
+        ExpressionAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["smile"] = "happy"
+        }
+    };
+
+    var roundTrip = CharacterAssetManifest.FromJson(manifest.ToJson());
+    Assert(roundTrip.Id == "miku-default" && roundTrip.DefaultFraming == AvatarFramingMode.FullBody, "Manifest framing/id round-trip failed.");
+    Assert(roundTrip.AnimationSlots["walk"] == "motions/walk.vrma", "Manifest animation slots round-trip failed.");
+    Assert(roundTrip.ExpressionAliases["smile"] == "happy", "Manifest expression aliases round-trip failed.");
+}
+
+static void TestCharacterControllerInertia()
+{
+    var doc = ProceduralAvatarBuilder.CreateCyberIdolTestAvatar();
+    var controller = new CharacterController(doc);
+    controller.Runtime.AmbientWind = Vector3.Zero;
+    var tailChain = doc.SpringBoneChains.First(c => c.Name == "TwinTailLeft");
+    var tipBefore = controller.Runtime.Pose.GetNodeWorldPosition(tailChain.JointNodeIndices[^1]);
+
+    // Simulate desktop pet being dragged quickly to the right (+X) -> hair trails toward -X!
+    controller.SetMovementVelocity(new Vector3(3.5f, 0f, 0f));
+    for (var i = 0; i < 45; i++)
+        controller.Step(1f / 60f);
+
+    var tipDuringDrag = controller.Runtime.Pose.GetNodeWorldPosition(tailChain.JointNodeIndices[^1]);
+    Assert(tipDuringDrag.X < tipBefore.X - 0.02f, $"SpringBone hair did not trail behind +X movement ({tipBefore.X:F3} -> {tipDuringDrag.X:F3}).");
+
+    // Apply impulse and verify simulation stays finite and responsive.
+    controller.SetMovementVelocity(Vector3.Zero);
+    controller.ApplyPhysicsImpulse(new Vector3(-6f, 1f, 0f));
+    for (var i = 0; i < 30; i++)
+        controller.Step(1f / 60f);
+    var tipAfter = controller.Runtime.Pose.GetNodeWorldPosition(tailChain.JointNodeIndices[^1]);
+    Assert(float.IsFinite(tipAfter.X) && float.IsFinite(tipAfter.Y) && float.IsFinite(tipAfter.Z), "Physics impulse destabilized SpringBone.");
 }
