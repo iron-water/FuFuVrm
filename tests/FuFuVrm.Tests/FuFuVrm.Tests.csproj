@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Description>Offline regression test suite for FuFuVrm and FuFuVrm.Avalonia.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FuFuVrm\FuFuVrm.csproj" />
+    <ProjectReference Include="..\..\src\FuFuVrm.Avalonia\FuFuVrm.Avalonia.csproj" />
+  </ItemGroup>
+</Project>

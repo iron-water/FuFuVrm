@@ -1,0 +1,173 @@
+using System.Numerics;
+
+namespace FuFuVrm;
+
+/// <summary>
+/// Right-handed Y-up 3D math helpers aligned with glTF 2.0, VRM, and OpenGL NDC [-1, 1].
+/// Matrices follow <see cref="Matrix4x4"/> row-vector convention so uploading with transpose=false
+/// maps directly to OpenGL column-major matrices.
+/// </summary>
+public static class VrmMath
+{
+    public const float DegToRad = MathF.PI / 180f;
+    public const float RadToDeg = 180f / MathF.PI;
+
+    public static Matrix4x4 ComposeTrs(Vector3 translation, Quaternion rotation, Vector3 scale)
+    {
+        var q = SafeNormalize(rotation);
+        return Matrix4x4.CreateScale(scale)
+            * Matrix4x4.CreateFromQuaternion(q)
+            * Matrix4x4.CreateTranslation(translation);
+    }
+
+    public static Quaternion SafeNormalize(Quaternion q)
+    {
+        var lenSq = q.LengthSquared();
+        if (lenSq < 1e-12f || !float.IsFinite(lenSq))
+            return Quaternion.Identity;
+        return Quaternion.Normalize(q);
+    }
+
+    public static Vector3 SafeNormalize(Vector3 v, Vector3 fallback)
+    {
+        var lenSq = v.LengthSquared();
+        if (lenSq < 1e-12f || !float.IsFinite(lenSq))
+            return fallback;
+        return v / MathF.Sqrt(lenSq);
+    }
+
+    public static Quaternion FromToRotation(Vector3 fromDirection, Vector3 toDirection)
+    {
+        var from = SafeNormalize(fromDirection, Vector3.UnitZ);
+        var to = SafeNormalize(toDirection, Vector3.UnitZ);
+        var dot = Math.Clamp(Vector3.Dot(from, to), -1f, 1f);
+        if (dot > 0.999999f)
+            return Quaternion.Identity;
+        if (dot < -0.999999f)
+        {
+            var ortho = Vector3.Cross(Vector3.UnitX, from);
+            if (ortho.LengthSquared() < 1e-6f)
+                ortho = Vector3.Cross(Vector3.UnitY, from);
+            return Quaternion.CreateFromAxisAngle(Vector3.Normalize(ortho), MathF.PI);
+        }
+
+        var axis = Vector3.Cross(from, to);
+        var s = MathF.Sqrt((1f + dot) * 2f);
+        var invS = 1f / s;
+        return SafeNormalize(new Quaternion(axis.X * invS, axis.Y * invS, axis.Z * invS, s * 0.5f));
+    }
+
+    /// <summary>
+    /// Creates a right-handed perspective projection matrix for OpenGL NDC depth [-1, +1].
+    /// </summary>
+    public static Matrix4x4 CreateOpenGlPerspective(float fovYRadians, float aspect, float nearPlane, float farPlane)
+    {
+        if (fovYRadians <= 0f || fovYRadians >= MathF.PI)
+            throw new ArgumentOutOfRangeException(nameof(fovYRadians));
+        if (aspect <= 0f)
+            throw new ArgumentOutOfRangeException(nameof(aspect));
+        if (nearPlane <= 0f || farPlane <= nearPlane)
+            throw new ArgumentOutOfRangeException(nameof(nearPlane));
+
+        var yScale = 1f / MathF.Tan(fovYRadians * 0.5f);
+        var xScale = yScale / aspect;
+        var depth = farPlane - nearPlane;
+
+        return new Matrix4x4(
+            xScale, 0f, 0f, 0f,
+            0f, yScale, 0f, 0f,
+            0f, 0f, -(farPlane + nearPlane) / depth, -1f,
+            0f, 0f, -(2f * farPlane * nearPlane) / depth, 0f);
+    }
+
+    /// <summary>
+    /// Creates a right-handed look-at view matrix.
+    /// </summary>
+    public static Matrix4x4 CreateLookAt(Vector3 eye, Vector3 target, Vector3 up)
+    {
+        var zAxis = SafeNormalize(eye - target, Vector3.UnitZ);
+        var xAxis = SafeNormalize(Vector3.Cross(up, zAxis), Vector3.UnitX);
+        var yAxis = Vector3.Cross(zAxis, xAxis);
+
+        return new Matrix4x4(
+            xAxis.X, yAxis.X, zAxis.X, 0f,
+            xAxis.Y, yAxis.Y, zAxis.Y, 0f,
+            xAxis.Z, yAxis.Z, zAxis.Z, 0f,
+            -Vector3.Dot(xAxis, eye),
+            -Vector3.Dot(yAxis, eye),
+            -Vector3.Dot(zAxis, eye),
+            1f);
+    }
+
+    public static Vector3 ExtractTranslation(in Matrix4x4 m) => new(m.M41, m.M42, m.M43);
+
+    public static Quaternion ExtractRotation(in Matrix4x4 m)
+    {
+        if (Matrix4x4.Decompose(m, out _, out var rot, out _))
+            return SafeNormalize(rot);
+        return Quaternion.Identity;
+    }
+
+    public static float ExpDampFactor(float sharpness, float deltaSeconds)
+    {
+        if (deltaSeconds <= 0f) return 0f;
+        if (sharpness <= 0f) return 1f;
+        return 1f - MathF.Exp(-sharpness * deltaSeconds);
+    }
+
+    /// <summary>
+    /// Unprojects normalized device coordinates (ndcX in [-1,1], ndcY in [-1,1] bottom-to-top)
+    /// into a world-space ray.
+    /// </summary>
+    public static bool TryUnprojectRay(
+        float ndcX,
+        float ndcY,
+        in Matrix4x4 viewProjection,
+        out Vector3 origin,
+        out Vector3 direction)
+    {
+        origin = Vector3.Zero;
+        direction = -Vector3.UnitZ;
+        if (!Matrix4x4.Invert(viewProjection, out var invVp))
+            return false;
+
+        var nearClip = Vector4.Transform(new Vector4(ndcX, ndcY, -1f, 1f), invVp);
+        var farClip = Vector4.Transform(new Vector4(ndcX, ndcY, 1f, 1f), invVp);
+        if (MathF.Abs(nearClip.W) < 1e-6f || MathF.Abs(farClip.W) < 1e-6f)
+            return false;
+
+        var nearWorld = new Vector3(nearClip.X, nearClip.Y, nearClip.Z) / nearClip.W;
+        var farWorld = new Vector3(farClip.X, farClip.Y, farClip.Z) / farClip.W;
+        origin = nearWorld;
+        direction = SafeNormalize(farWorld - nearWorld, -Vector3.UnitZ);
+        return true;
+    }
+
+    public static bool TryIntersectPlane(
+        Vector3 rayOrigin,
+        Vector3 rayDirection,
+        Vector3 planePoint,
+        Vector3 planeNormal,
+        out Vector3 hitPoint)
+    {
+        hitPoint = planePoint;
+        var denom = Vector3.Dot(rayDirection, planeNormal);
+        if (MathF.Abs(denom) < 1e-6f)
+            return false;
+
+        var t = Vector3.Dot(planePoint - rayOrigin, planeNormal) / denom;
+        if (t < 0f)
+            return false;
+
+        hitPoint = rayOrigin + rayDirection * t;
+        return true;
+    }
+
+    public static float SmoothStep(float edge0, float edge1, float x)
+    {
+        if (MathF.Abs(edge1 - edge0) < 1e-6f)
+            return x >= edge1 ? 1f : 0f;
+        var t = Math.Clamp((x - edge0) / (edge1 - edge0), 0f, 1f);
+        return t * t * (3f - 2f * t);
+    }
+}

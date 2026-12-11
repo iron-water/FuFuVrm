@@ -1,0 +1,173 @@
+using System.Numerics;
+
+namespace FuFuVrm;
+
+/// <summary>
+/// Unified real-time character runtime coordinating rest pose, optional animation clip playback,
+/// smooth root turnaround, subtle alive breathing & auto-blink primitives, LookAt eye/head tracking,
+/// left/right 2-Bone arm IK, and SpringBone Verlet physics.
+/// Contains zero application/installer choreography.
+/// </summary>
+public sealed class AvatarRuntime
+{
+    private float _elapsed;
+    private float _clipTime;
+    private float _nextBlinkTime = 2.8f;
+    private float _blinkTimer = -1f;
+    private float _targetYawOffsetRadians;
+    private float _currentYawOffsetRadians;
+
+    public AvatarRuntime(VrmDocument document)
+    {
+        Document = document ?? throw new ArgumentNullException(nameof(document));
+        Pose = new AvatarPose(document);
+        SpringBones = new SpringBoneSolver(Pose);
+        LookAt = new LookAtSolver();
+        LeftArmReach = new ArmReachState();
+        RightArmReach = new ArmReachState();
+    }
+
+    public VrmDocument Document { get; }
+    public AvatarPose Pose { get; }
+    public SpringBoneSolver SpringBones { get; }
+    public LookAtSolver LookAt { get; }
+    public ArmReachState LeftArmReach { get; }
+    public ArmReachState RightArmReach { get; }
+
+    public VrmAnimationClip? ActiveClip { get; private set; }
+    public bool LoopActiveClip { get; set; } = true;
+    public float ClipPlaybackSpeed { get; set; } = 1f;
+
+    /// <summary>Optional ambient wind applied to SpringBone chains (hair, ribbon, tie).</summary>
+    public Vector3 AmbientWind { get; set; } = new(0.65f, 0.12f, -0.25f);
+
+    /// <summary>Enables subtle sinusoidal chest breathing motion.</summary>
+    public bool EnableSubtleBreathing { get; set; } = true;
+
+    /// <summary>Enables natural periodic eyelid blink via the 'blink' VRM expression.</summary>
+    public bool EnableAutoBlink { get; set; } = true;
+
+    /// <summary>Damping sharpness for root turnaround transitions.</summary>
+    public float TurnDampingSharpness { get; set; } = 7.5f;
+
+    /// <summary>Additional root yaw in degrees relative to the avatar's forward camera orientation.</summary>
+    public float TargetTurnYawDegrees
+    {
+        get => _targetYawOffsetRadians * VrmMath.RadToDeg;
+        set => _targetYawOffsetRadians = value * VrmMath.DegToRad;
+    }
+
+    public float CurrentTurnYawDegrees => _currentYawOffsetRadians * VrmMath.RadToDeg;
+
+    public float ElapsedSeconds => _elapsed;
+
+    public void PlayClip(VrmAnimationClip? clip, bool loop = true, float speed = 1f)
+    {
+        ActiveClip = clip;
+        LoopActiveClip = loop;
+        ClipPlaybackSpeed = speed;
+        _clipTime = 0f;
+    }
+
+    public void SetTurnYawDegreesImmediate(float yawDegrees)
+    {
+        _targetYawOffsetRadians = yawDegrees * VrmMath.DegToRad;
+        _currentYawOffsetRadians = _targetYawOffsetRadians;
+        Pose.RootYawRadians = Document.DefaultForwardYawRadians + _currentYawOffsetRadians;
+    }
+
+    public void SetExpression(string expressionName, float weight) =>
+        Pose.SetExpressionWeight(expressionName, weight);
+
+    public void Step(float deltaSeconds)
+    {
+        if (deltaSeconds <= 0f) return;
+        var dt = Math.Clamp(deltaSeconds, 1f / 240f, 1f / 15f);
+        _elapsed += dt;
+
+        // 1. Smoothly damp turnaround yaw.
+        var yawFactor = VrmMath.ExpDampFactor(TurnDampingSharpness, dt);
+        _currentYawOffsetRadians += (_targetYawOffsetRadians - _currentYawOffsetRadians) * yawFactor;
+        Pose.RootYawRadians = Document.DefaultForwardYawRadians + _currentYawOffsetRadians;
+
+        // 2. Start from rest pose and layer optional clip playback.
+        Pose.ResetToRestPose();
+        if (ActiveClip is not null)
+        {
+            _clipTime += dt * ClipPlaybackSpeed;
+            AnimationSampler.SampleInto(Pose, ActiveClip, _clipTime, LoopActiveClip, blendWeight: 1f);
+        }
+
+        // 3. Subtle alive breathing on Spine/Chest + gentle arm relaxation (non-choreographic baseline).
+        if (EnableSubtleBreathing)
+        {
+            var breath = MathF.Sin(_elapsed * 2.1f);
+            if (Document.TryGetHumanoidNode(HumanoidBone.Chest, out var chestIdx))
+            {
+                Pose.LocalRotations[chestIdx] = VrmMath.SafeNormalize(
+                    Pose.LocalRotations[chestIdx] * Quaternion.CreateFromAxisAngle(Vector3.UnitX, breath * 0.018f));
+            }
+            if (Document.TryGetHumanoidNode(HumanoidBone.Hips, out var hipsIdx))
+            {
+                Pose.LocalTranslations[hipsIdx] += new Vector3(0f, breath * 0.005f, 0f);
+            }
+        }
+
+        // 4. Eye & head LookAt.
+        LookAt.StepAndApply(Pose, dt);
+
+        // 5. Evaluate FK before IK & SpringBones.
+        Pose.EvaluateWorldMatrices();
+
+        // 6. Smooth 2-Bone Arm IK (left & right independently).
+        LeftArmReach.Step(dt);
+        if (LeftArmReach.CurrentWeight > 0.001f)
+            TwoBoneIkSolver.SolveArm(Pose, ArmSide.Left, LeftArmReach.CurrentWorldPosition, LeftArmReach.CurrentWeight, LeftArmReach.PoleHintWorld);
+
+        RightArmReach.Step(dt);
+        if (RightArmReach.CurrentWeight > 0.001f)
+            TwoBoneIkSolver.SolveArm(Pose, ArmSide.Right, RightArmReach.CurrentWorldPosition, RightArmReach.CurrentWeight, RightArmReach.PoleHintWorld);
+
+        // 7. SpringBone Verlet physics with gentle oscillating breeze.
+        var windPulse = new Vector3(
+            AmbientWind.X * (0.75f + 0.45f * MathF.Sin(_elapsed * 1.9f)),
+            AmbientWind.Y * MathF.Cos(_elapsed * 1.3f),
+            AmbientWind.Z * (0.8f + 0.35f * MathF.Sin(_elapsed * 2.4f + 1.1f)));
+        SpringBones.Step(Pose, dt, windPulse);
+
+        // 8. Natural periodic blink & morph weight resolution.
+        UpdateAutoBlink(dt);
+        Pose.ResolveMorphWeights();
+    }
+
+    private void UpdateAutoBlink(float dt)
+    {
+        if (!EnableAutoBlink) return;
+
+        if (_blinkTimer < 0f)
+        {
+            _nextBlinkTime -= dt;
+            if (_nextBlinkTime <= 0f)
+            {
+                _blinkTimer = 0f;
+                // Deterministic pseudo-random interval between 2.6s and 5.2s without allocating Random.
+                var frac = MathF.Abs(MathF.Sin(_elapsed * 12.9898f) * 43758.5453f) % 1f;
+                _nextBlinkTime = 2.6f + frac * 2.6f;
+            }
+            return;
+        }
+
+        const float blinkDuration = 0.16f;
+        _blinkTimer += dt;
+        if (_blinkTimer >= blinkDuration)
+        {
+            _blinkTimer = -1f;
+            Pose.SetExpressionWeight("blink", 0f);
+            return;
+        }
+
+        var phase = _blinkTimer / blinkDuration;
+        var blinkWeight = phase < 0.45f ? phase / 0.45f : (1f - phase) / 0.55f;
+        Pose.SetExpressionWeight("blink", Math.Clamp(blinkWeight, 0f, 1f));
+    }
+}
