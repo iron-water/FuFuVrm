@@ -25,17 +25,38 @@ public static class AnimationSampler
 
             FindKeyframeSpan(ch.InputTimes, t, out var i0, out var i1, out var alpha, out var dt);
             var stride = ch.ComponentStride;
+            var flipForward = (ch.SourceSpecVersion == VrmSpecVersion.Vrm0) != (pose.Document.Metadata.SpecVersion == VrmSpecVersion.Vrm0);
 
             switch (ch.Path)
             {
                 case VrmAnimationPath.Translation when stride >= 3:
                 {
                     var v = SampleVec3(ch, i0, i1, alpha, dt);
-                    pose.LocalTranslations[nodeIdx] = Vector3.Lerp(pose.LocalTranslations[nodeIdx], v, blendWeight);
+                    if (ch.TargetHumanoidBone is { } bone)
+                    {
+                        if (bone != HumanoidBone.Hips) break;
+
+                        var deltaSrcLocal = v - ch.SourceRestLocalTranslation;
+                        var deltaWorld = Vector3.Transform(deltaSrcLocal, ch.SourceRestParentWorldRotation);
+                        if (flipForward)
+                            deltaWorld = new Vector3(-deltaWorld.X, deltaWorld.Y, -deltaWorld.Z);
+
+                        if (ch.SourceHipsHeight > 1e-3f && pose.RestHipsHeight > 1e-3f)
+                            deltaWorld *= pose.RestHipsHeight / ch.SourceHipsHeight;
+
+                        var invDstParent = Quaternion.Inverse(pose.GetRestParentWorldRotation(nodeIdx));
+                        var targetLocalPos = pose.Document.Nodes[nodeIdx].LocalTranslation + Vector3.Transform(deltaWorld, invDstParent);
+                        pose.LocalTranslations[nodeIdx] = Vector3.Lerp(pose.LocalTranslations[nodeIdx], targetLocalPos, blendWeight);
+                    }
+                    else
+                    {
+                        pose.LocalTranslations[nodeIdx] = Vector3.Lerp(pose.LocalTranslations[nodeIdx], v, blendWeight);
+                    }
                     break;
                 }
                 case VrmAnimationPath.Scale when stride >= 3:
                 {
+                    if (ch.TargetHumanoidBone is not null) break;
                     var v = SampleVec3(ch, i0, i1, alpha, dt);
                     pose.LocalScales[nodeIdx] = Vector3.Lerp(pose.LocalScales[nodeIdx], v, blendWeight);
                     break;
@@ -43,8 +64,28 @@ public static class AnimationSampler
                 case VrmAnimationPath.Rotation when stride >= 4:
                 {
                     var q = SampleQuaternion(ch, i0, i1, alpha, dt);
+                    if (ch.TargetHumanoidBone is not null)
+                    {
+                        var qNorm = VrmMath.SafeNormalize(
+                            ch.SourceRestParentWorldRotation * q * Quaternion.Inverse(ch.SourceRestWorldRotation));
+                        if (flipForward)
+                            qNorm = new Quaternion(-qNorm.X, qNorm.Y, -qNorm.Z, qNorm.W);
+
+                        var dstParent = pose.GetRestParentWorldRotation(nodeIdx);
+                        var dstWorld = pose.GetRestWorldRotation(nodeIdx);
+                        q = VrmMath.SafeNormalize(Quaternion.Inverse(dstParent) * qNorm * dstWorld);
+                    }
                     pose.LocalRotations[nodeIdx] = VrmMath.SafeNormalize(
                         Quaternion.Slerp(pose.LocalRotations[nodeIdx], q, blendWeight));
+                    break;
+                }
+                case VrmAnimationPath.Weights when stride >= 1:
+                {
+                    var meshIdx = pose.Document.Nodes[nodeIdx].MeshIndex;
+                    if (meshIdx < 0) break;
+                    Span<float> weights = stride <= 128 ? stackalloc float[stride] : new float[stride];
+                    SampleWeights(ch, i0, i1, alpha, dt, weights);
+                    pose.SetAnimatedMorphWeights(meshIdx, weights, blendWeight);
                     break;
                 }
             }
@@ -126,6 +167,54 @@ public static class AnimationSampler
         if (ch.Interpolation == VrmAnimationInterpolation.Step || i0 == i1) return qa;
         var qb = ReadQuat(vals, i1 * 4);
         return VrmMath.SafeNormalize(Quaternion.Slerp(qa, qb, alpha));
+    }
+
+    private static void SampleWeights(VrmAnimationChannel ch, int i0, int i1, float alpha, float dt, Span<float> dst)
+    {
+        var vals = ch.OutputValues;
+        var stride = dst.Length;
+        if (ch.Interpolation == VrmAnimationInterpolation.CubicSpline)
+        {
+            var o0 = i0 * stride * 3;
+            var o1 = i1 * stride * 3;
+            if (o1 + stride * 3 - 1 >= vals.Length)
+            {
+                for (var k = 0; k < stride; k++)
+                    dst[k] = i0 * stride + k < vals.Length ? vals[i0 * stride + k] : 0f;
+                return;
+            }
+            var t2 = alpha * alpha;
+            var t3 = t2 * alpha;
+            var h00 = 2f * t3 - 3f * t2 + 1f;
+            var h10 = t3 - 2f * t2 + alpha;
+            var h01 = -2f * t3 + 3f * t2;
+            var h11 = t3 - t2;
+            for (var k = 0; k < stride; k++)
+            {
+                var v0 = vals[o0 + stride + k];
+                var b0 = vals[o0 + stride * 2 + k];
+                var a1 = vals[o1 + k];
+                var v1 = vals[o1 + stride + k];
+                dst[k] = h00 * v0 + h10 * (dt * b0) + h01 * v1 + h11 * (dt * a1);
+            }
+            return;
+        }
+
+        var base0 = i0 * stride;
+        var base1 = i1 * stride;
+        for (var k = 0; k < stride; k++)
+        {
+            var a = base0 + k < vals.Length ? vals[base0 + k] : 0f;
+            if (ch.Interpolation == VrmAnimationInterpolation.Step || i0 == i1)
+            {
+                dst[k] = a;
+            }
+            else
+            {
+                var b = base1 + k < vals.Length ? vals[base1 + k] : a;
+                dst[k] = a + (b - a) * alpha;
+            }
+        }
     }
 
     private static Vector3 ReadVec3(float[] vals, int offset) =>
