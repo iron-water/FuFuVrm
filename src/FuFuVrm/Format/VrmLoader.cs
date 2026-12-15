@@ -104,7 +104,7 @@ public static class VrmLoader
         foreach (var (bone, nodeIdx) in humanoid)
             nodeToHumanoid[nodeIdx] = bone;
 
-        var animations = ParseAnimations(root, reader, nodeToHumanoid);
+        var animations = ParseAnimations(root, reader, nodes, humanoid, nodeToHumanoid, spec);
 
         return new VrmDocument
         {
@@ -159,13 +159,21 @@ public static class VrmLoader
     }
 
     private readonly record struct BufferViewInfo(int Buffer, int ByteOffset, int ByteLength, int ByteStride);
+    private readonly record struct SparseAccessorInfo(
+        int Count,
+        int IndicesBufferView,
+        int IndicesByteOffset,
+        int IndicesComponentType,
+        int ValuesBufferView,
+        int ValuesByteOffset);
     private readonly record struct AccessorInfo(
         int BufferView,
         int ByteOffset,
         int ComponentType,
         int Count,
         string Type,
-        bool Normalized);
+        bool Normalized,
+        SparseAccessorInfo? Sparse);
 
     private static List<BufferViewInfo> ParseBufferViews(JsonElement root)
     {
@@ -190,13 +198,32 @@ public static class VrmLoader
             return list;
         foreach (var item in arr.EnumerateArray())
         {
+            SparseAccessorInfo? sparse = null;
+            if (item.TryGetProperty("sparse", out var spEl) && spEl.ValueKind == JsonValueKind.Object)
+            {
+                var spCount = GetInt(spEl, "count", 0);
+                if (spCount > 0 &&
+                    spEl.TryGetProperty("indices", out var idxEl) && idxEl.ValueKind == JsonValueKind.Object &&
+                    spEl.TryGetProperty("values", out var valEl) && valEl.ValueKind == JsonValueKind.Object)
+                {
+                    sparse = new SparseAccessorInfo(
+                        spCount,
+                        GetInt(idxEl, "bufferView", -1),
+                        GetInt(idxEl, "byteOffset", 0),
+                        GetInt(idxEl, "componentType", 5123),
+                        GetInt(valEl, "bufferView", -1),
+                        GetInt(valEl, "byteOffset", 0));
+                }
+            }
+
             list.Add(new AccessorInfo(
                 GetInt(item, "bufferView", -1),
                 GetInt(item, "byteOffset", 0),
                 GetInt(item, "componentType", 5126),
                 GetInt(item, "count", 0),
                 GetString(item, "type", "SCALAR"),
-                GetBool(item, "normalized", false)));
+                GetBool(item, "normalized", false),
+                sparse));
         }
         return list;
     }
@@ -873,8 +900,7 @@ public static class VrmLoader
             var rootBones = GetIntArray(bg, "bones");
             foreach (var rootBone in rootBones)
             {
-                var expanded = ExpandChainFromRoot(rootBone, nodes);
-                if (expanded.Length >= 2)
+                foreach (var expanded in ExpandChainsFromRoot(rootBone, nodes))
                 {
                     chains.Add(new VrmSpringBoneChain
                     {
@@ -893,20 +919,67 @@ public static class VrmLoader
         }
     }
 
-    private static int[] ExpandChainFromRoot(int rootNode, List<VrmNode> nodes)
+    private static List<int[]> ExpandChainsFromRoot(int rootNode, List<VrmNode> nodes)
     {
-        if (rootNode < 0 || rootNode >= nodes.Count) return [];
-        var chain = new List<int> { rootNode };
-        var current = rootNode;
-        var guard = 0;
-        while (guard++ < 64 && nodes[current].Children.Length > 0)
+        var chains = new List<int[]>();
+        if (rootNode < 0 || rootNode >= nodes.Count) return chains;
+
+        var visited = new HashSet<int>();
+
+        void Walk(int startNode)
         {
-            var next = nodes[current].Children[0];
-            if (next < 0 || next >= nodes.Count || chain.Contains(next)) break;
-            chain.Add(next);
-            current = next;
+            var current = startNode;
+            var path = new List<int> { current };
+            visited.Add(current);
+
+            var guard = 0;
+            while (guard++ < 64)
+            {
+                var children = nodes[current].Children;
+                if (children.Length == 0)
+                {
+                    if (path.Count >= 2) chains.Add(path.ToArray());
+                    return;
+                }
+
+                if (children.Length == 1)
+                {
+                    var next = children[0];
+                    if (next < 0 || next >= nodes.Count || !visited.Add(next))
+                    {
+                        if (path.Count >= 2) chains.Add(path.ToArray());
+                        return;
+                    }
+                    path.Add(next);
+                    current = next;
+                    continue;
+                }
+
+                // Branch point: emit linear trunk (if >= 2 nodes), then start independent chains per branch
+                // so sibling chains do not fight over the shared branch node's LocalRotation.
+                if (path.Count >= 2)
+                    chains.Add(path.ToArray());
+
+                foreach (var child in children)
+                {
+                    if (child < 0 || child >= nodes.Count || visited.Contains(child)) continue;
+                    if (nodes[child].Children.Length > 0)
+                    {
+                        Walk(child);
+                    }
+                    else if (path.Count == 1 && visited.Add(child))
+                    {
+                        chains.Add([current, child]);
+                    }
+                }
+                return;
+            }
+
+            if (path.Count >= 2) chains.Add(path.ToArray());
         }
-        return chain.ToArray();
+
+        Walk(rootNode);
+        return chains;
     }
 
     private static void ParseVrm1SpringBones(
@@ -1010,14 +1083,56 @@ public static class VrmLoader
         }
     }
 
+    private static (Quaternion[] WorldRots, Quaternion[] ParentWorldRots, float HipsHeight) ComputeRestOrientations(
+        List<VrmNode> nodes,
+        Dictionary<HumanoidBone, int> humanoid)
+    {
+        var count = nodes.Count;
+        var worldRots = new Quaternion[count];
+        var parentRots = new Quaternion[count];
+        var worldPos = new Vector3[count];
+        var computed = new bool[count];
+
+        void Compute(int index)
+        {
+            if (index < 0 || index >= count || computed[index]) return;
+            computed[index] = true;
+            var node = nodes[index];
+            var pRot = Quaternion.Identity;
+            var pPos = Vector3.Zero;
+            if (node.ParentIndex >= 0 && node.ParentIndex < count)
+            {
+                Compute(node.ParentIndex);
+                pRot = worldRots[node.ParentIndex];
+                pPos = worldPos[node.ParentIndex];
+            }
+            parentRots[index] = pRot;
+            worldRots[index] = VrmMath.SafeNormalize(pRot * node.LocalRotation);
+            worldPos[index] = pPos + Vector3.Transform(node.LocalTranslation, pRot);
+        }
+
+        for (var i = 0; i < count; i++) Compute(i);
+
+        var hipsHeight = humanoid.TryGetValue(HumanoidBone.Hips, out var hipsIdx) && hipsIdx >= 0 && hipsIdx < count
+            ? MathF.Abs(worldPos[hipsIdx].Y)
+            : 0f;
+        return (worldRots, parentRots, hipsHeight);
+    }
+
     private static List<VrmAnimationClip> ParseAnimations(
         JsonElement root,
         AccessorReader reader,
-        Dictionary<int, HumanoidBone> nodeToHumanoid)
+        List<VrmNode> nodes,
+        Dictionary<HumanoidBone, int> humanoid,
+        Dictionary<int, HumanoidBone> nodeToHumanoid,
+        VrmSpecVersion spec)
     {
         var clips = new List<VrmAnimationClip>();
         if (!root.TryGetProperty("animations", out var animArr) || animArr.ValueKind != JsonValueKind.Array)
             return clips;
+
+        var (restWorldRots, restParentRots, srcHipsHeight) = ComputeRestOrientations(nodes, humanoid);
+        var clipSpec = spec == VrmSpecVersion.GltfOnly ? VrmSpecVersion.Vrm1 : spec;
 
         var idx = 0;
         foreach (var animEl in animArr.EnumerateArray())
@@ -1075,6 +1190,7 @@ public static class VrmLoader
 
                     maxDuration = MathF.Max(maxDuration, times[^1]);
                     HumanoidBone? humanoidBone = nodeToHumanoid.TryGetValue(nodeIdx, out var hb) ? hb : null;
+                    var validNode = nodeIdx >= 0 && nodeIdx < nodes.Count;
                     channels.Add(new VrmAnimationChannel
                     {
                         TargetNodeIndex = nodeIdx,
@@ -1083,7 +1199,13 @@ public static class VrmLoader
                         Interpolation = interp,
                         InputTimes = times,
                         OutputValues = values,
-                        ComponentStride = stride
+                        ComponentStride = stride,
+                        SourceRestLocalRotation = validNode ? nodes[nodeIdx].LocalRotation : Quaternion.Identity,
+                        SourceRestWorldRotation = validNode ? restWorldRots[nodeIdx] : Quaternion.Identity,
+                        SourceRestParentWorldRotation = validNode ? restParentRots[nodeIdx] : Quaternion.Identity,
+                        SourceRestLocalTranslation = validNode ? nodes[nodeIdx].LocalTranslation : Vector3.Zero,
+                        SourceHipsHeight = srcHipsHeight,
+                        SourceSpecVersion = clipSpec
                     });
                 }
             }
@@ -1182,14 +1304,17 @@ public static class VrmLoader
         {
             var (buf, start, stride, acc, _) = Resolve(accessorIndex);
             var result = new float[acc.Count];
-            if (buf.Length == 0) return result;
             var compSize = ComponentByteSize(acc.ComponentType);
-            for (var i = 0; i < acc.Count; i++)
+            if (buf.Length > 0)
             {
-                var off = start + i * stride;
-                if (off + compSize <= buf.Length)
-                    result[i] = ReadComponentAsFloat(buf.AsSpan(off, compSize), acc.ComponentType, acc.Normalized);
+                for (var i = 0; i < acc.Count; i++)
+                {
+                    var off = start + i * stride;
+                    if (off + compSize <= buf.Length)
+                        result[i] = ReadComponentAsFloat(buf.AsSpan(off, compSize), acc.ComponentType, acc.Normalized);
+                }
             }
+            ApplySparseFloats(acc, 1, result);
             return result;
         }
 
@@ -1197,19 +1322,58 @@ public static class VrmLoader
         {
             var (buf, start, stride, acc, comps) = Resolve(accessorIndex);
             var result = new float[acc.Count * comps];
-            if (buf.Length == 0) return result;
             var compSize = ComponentByteSize(acc.ComponentType);
-            for (var i = 0; i < acc.Count; i++)
+            if (buf.Length > 0)
             {
-                var elemBase = start + i * stride;
-                for (var c = 0; c < comps; c++)
+                for (var i = 0; i < acc.Count; i++)
                 {
-                    var off = elemBase + c * compSize;
-                    if (off + compSize <= buf.Length)
-                        result[i * comps + c] = ReadComponentAsFloat(buf.AsSpan(off, compSize), acc.ComponentType, acc.Normalized);
+                    var elemBase = start + i * stride;
+                    for (var c = 0; c < comps; c++)
+                    {
+                        var off = elemBase + c * compSize;
+                        if (off + compSize <= buf.Length)
+                            result[i * comps + c] = ReadComponentAsFloat(buf.AsSpan(off, compSize), acc.ComponentType, acc.Normalized);
+                    }
                 }
             }
+            ApplySparseFloats(acc, comps, result);
             return result;
+        }
+
+        private void ApplySparseFloats(AccessorInfo acc, int comps, float[] destination)
+        {
+            if (acc.Sparse is not { } sp || sp.Count <= 0) return;
+            if (sp.IndicesBufferView < 0 || sp.IndicesBufferView >= views.Count) return;
+            if (sp.ValuesBufferView < 0 || sp.ValuesBufferView >= views.Count) return;
+
+            var idxBv = views[sp.IndicesBufferView];
+            var valBv = views[sp.ValuesBufferView];
+            if (idxBv.Buffer < 0 || idxBv.Buffer >= buffers.Count) return;
+            if (valBv.Buffer < 0 || valBv.Buffer >= buffers.Count) return;
+
+            var idxBuf = buffers[idxBv.Buffer];
+            var valBuf = buffers[valBv.Buffer];
+            var idxStart = idxBv.ByteOffset + sp.IndicesByteOffset;
+            var valStart = valBv.ByteOffset + sp.ValuesByteOffset;
+            var idxCompSize = ComponentByteSize(sp.IndicesComponentType);
+            var valCompSize = ComponentByteSize(acc.ComponentType);
+            var valElemSize = comps * valCompSize;
+
+            for (var i = 0; i < sp.Count; i++)
+            {
+                var idxOff = idxStart + i * idxCompSize;
+                if (idxOff + idxCompSize > idxBuf.Length) break;
+                var targetElem = (int)ReadComponentAsUInt(idxBuf.AsSpan(idxOff, idxCompSize), sp.IndicesComponentType);
+                if (targetElem < 0 || targetElem >= acc.Count) continue;
+
+                var valElemBase = valStart + i * valElemSize;
+                for (var c = 0; c < comps; c++)
+                {
+                    var off = valElemBase + c * valCompSize;
+                    if (off + valCompSize <= valBuf.Length)
+                        destination[targetElem * comps + c] = ReadComponentAsFloat(valBuf.AsSpan(off, valCompSize), acc.ComponentType, acc.Normalized);
+                }
+            }
         }
 
         public Vector2[] ReadVec2(int accessorIndex)
