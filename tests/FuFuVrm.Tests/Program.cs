@@ -23,7 +23,10 @@ var tests = new (string Name, Action Run)[]
     ("LipSync_AudioRmsAndStreamingTextVisemes", TestLipSyncController),
     ("CharacterHitTester_PartHitAndTransparentMiss", TestCharacterHitTester),
     ("AutoFrame_FullBodyUpperBodyBustAndManifestRoundTrip", TestAutoFrameAndManifest),
-    ("CharacterController_MovementVelocityAndPhysicsImpulse", TestCharacterControllerInertia)
+    ("CharacterController_MovementVelocityAndPhysicsImpulse", TestCharacterControllerInertia),
+    ("VrmLoader_ParsesSparseMorphAccessor", TestSparseMorphAccessor),
+    ("VrmLoader_ExpandsBranchedVrm0SpringBones", TestBranchedVrm0SpringBones),
+    ("AnimationSampler_RetargetsRestPoseVrm0FlipAndWeights", TestVrmaRestPoseRetargetAndWeights)
 };
 
 var failed = 0;
@@ -699,4 +702,212 @@ static void TestCharacterControllerInertia()
         controller.Step(1f / 60f);
     var tipAfter = controller.Runtime.Pose.GetNodeWorldPosition(tailChain.JointNodeIndices[^1]);
     Assert(float.IsFinite(tipAfter.X) && float.IsFinite(tipAfter.Y) && float.IsFinite(tipAfter.Z), "Physics impulse destabilized SpringBone.");
+}
+
+static void TestSparseMorphAccessor()
+{
+    using var bin = new MemoryStream();
+    void WriteFloats(params float[] values)
+    {
+        Span<byte> buf = stackalloc byte[4];
+        foreach (var v in values)
+        {
+            BinaryPrimitives.WriteSingleLittleEndian(buf, v);
+            bin.Write(buf);
+        }
+    }
+    void WriteUShorts(params ushort[] values)
+    {
+        Span<byte> buf = stackalloc byte[2];
+        foreach (var v in values)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(buf, v);
+            bin.Write(buf);
+        }
+    }
+
+    var posOff = (int)bin.Length;
+    WriteFloats(0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f);
+    var posLen = (int)bin.Length - posOff;
+
+    var spIdxOff = (int)bin.Length;
+    WriteUShorts(1);
+    while (bin.Length % 4 != 0) bin.WriteByte(0);
+    var spIdxLen = 2;
+
+    var spValOff = (int)bin.Length;
+    WriteFloats(0f, 0.25f, 0.5f);
+    var spValLen = (int)bin.Length - spValOff;
+
+    var binBytes = bin.ToArray();
+    var json = $$"""
+    {
+      "asset": { "version": "2.0" },
+      "scene": 0,
+      "scenes": [ { "nodes": [0] } ],
+      "nodes": [ { "name": "MeshNode", "mesh": 0 } ],
+      "meshes": [
+        {
+          "name": "Face",
+          "primitives": [
+            {
+              "attributes": { "POSITION": 0 },
+              "targets": [ { "POSITION": 1 } ]
+            }
+          ]
+        }
+      ],
+      "buffers": [ { "byteLength": {{binBytes.Length}} } ],
+      "bufferViews": [
+        { "buffer": 0, "byteOffset": {{posOff}}, "byteLength": {{posLen}} },
+        { "buffer": 0, "byteOffset": {{spIdxOff}}, "byteLength": {{spIdxLen}} },
+        { "buffer": 0, "byteOffset": {{spValOff}}, "byteLength": {{spValLen}} }
+      ],
+      "accessors": [
+        { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+        {
+          "componentType": 5126,
+          "count": 3,
+          "type": "VEC3",
+          "sparse": {
+            "count": 1,
+            "indices": { "bufferView": 1, "byteOffset": 0, "componentType": 5123 },
+            "values": { "bufferView": 2, "byteOffset": 0 }
+          }
+        }
+      ]
+    }
+    """;
+
+    var doc = VrmLoader.LoadFromBytes(GlbContainer.Write(json, binBytes));
+    var deltas = doc.Meshes[0].Primitives[0].MorphTargets[0].PositionDeltas;
+    Assert(deltas.Length == 3, "Sparse morph accessor count mismatch.");
+    AssertNear(deltas[0].Length(), 0f, 1e-5f, "Unpatched sparse vertex 0 should remain zero.");
+    AssertNear(deltas[1].Y, 0.25f, 1e-5f, "Sparse vertex 1 Y delta mismatch.");
+    AssertNear(deltas[1].Z, 0.5f, 1e-5f, "Sparse vertex 1 Z delta mismatch.");
+    AssertNear(deltas[2].Length(), 0f, 1e-5f, "Unpatched sparse vertex 2 should remain zero.");
+}
+
+static void TestBranchedVrm0SpringBones()
+{
+    var json = """
+    {
+      "asset": { "version": "2.0" },
+      "scene": 0,
+      "scenes": [ { "nodes": [0] } ],
+      "nodes": [
+        { "name": "Head", "children": [1] },
+        { "name": "HairRoot", "children": [2, 4] },
+        { "name": "Left0", "children": [3] },
+        { "name": "Left1" },
+        { "name": "Right0", "children": [5] },
+        { "name": "Right1" }
+      ],
+      "extensions": {
+        "VRM": {
+          "meta": { "title": "BranchedHair0" },
+          "humanoid": { "humanBones": [ { "bone": "head", "node": 0 } ] },
+          "secondaryAnimation": {
+            "boneGroups": [
+              { "comment": "Bangs", "bones": [1] }
+            ]
+          }
+        }
+      }
+    }
+    """;
+
+    var doc = VrmLoader.LoadFromBytes(GlbContainer.Write(json, []));
+    Assert(doc.SpringBoneChains.Count == 2, $"Expected 2 branched VRM 0.x spring chains, got {doc.SpringBoneChains.Count}.");
+    Assert(doc.SpringBoneChains[0].JointNodeIndices.SequenceEqual([2, 3]), "Left spring branch mismatch.");
+    Assert(doc.SpringBoneChains[1].JointNodeIndices.SequenceEqual([4, 5]), "Right spring branch mismatch.");
+}
+
+static void TestVrmaRestPoseRetargetAndWeights()
+{
+    var srcRest = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 30f * VrmMath.DegToRad);
+    var worldPitch = Quaternion.CreateFromAxisAngle(Vector3.UnitX, 20f * VrmMath.DegToRad);
+    var srcAnimEnd = VrmMath.SafeNormalize(worldPitch * srcRest);
+
+    var clip = new VrmAnimationClip
+    {
+        Name = "RestAndPitch",
+        Duration = 1f,
+        Channels =
+        [
+            new VrmAnimationChannel
+            {
+                TargetNodeIndex = 0,
+                TargetHumanoidBone = HumanoidBone.Head,
+                Path = VrmAnimationPath.Rotation,
+                Interpolation = VrmAnimationInterpolation.Linear,
+                InputTimes = [0f, 1f],
+                OutputValues = [srcRest.X, srcRest.Y, srcRest.Z, srcRest.W, srcAnimEnd.X, srcAnimEnd.Y, srcAnimEnd.Z, srcAnimEnd.W],
+                ComponentStride = 4,
+                SourceRestLocalRotation = srcRest,
+                SourceRestWorldRotation = srcRest,
+                SourceRestParentWorldRotation = Quaternion.Identity,
+                SourceSpecVersion = VrmSpecVersion.Vrm1
+            },
+            new VrmAnimationChannel
+            {
+                TargetNodeIndex = 0,
+                Path = VrmAnimationPath.Weights,
+                Interpolation = VrmAnimationInterpolation.Linear,
+                InputTimes = [0f, 1f],
+                OutputValues = [0f, 0.75f],
+                ComponentStride = 1
+            }
+        ]
+    };
+
+    var dstRest = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -15f * VrmMath.DegToRad);
+    var dstDoc = new VrmDocument
+    {
+        Metadata = new VrmMetadata("TargetVrm0", "1", "Test", "MIT", VrmSpecVersion.Vrm0),
+        Nodes = [new VrmNode { Index = 0, Name = "Head", LocalRotation = dstRest, MeshIndex = 0 }],
+        RootNodeIndices = [0],
+        Meshes =
+        [
+            new VrmMesh
+            {
+                Name = "Face",
+                Primitives =
+                [
+                    new VrmPrimitive
+                    {
+                        Positions = [Vector3.Zero],
+                        Normals = [Vector3.UnitY],
+                        TexCoords = [Vector2.Zero],
+                        JointIndices = [0, 0, 0, 0],
+                        JointWeights = [new Vector4(1, 0, 0, 0)],
+                        Indices = [0],
+                        MorphTargets = [new VrmMorphTarget { Name = "blink", PositionDeltas = [Vector3.UnitY] }]
+                    }
+                ]
+            }
+        ],
+        Skins = [],
+        Materials = [],
+        Textures = [],
+        HumanoidBones = new Dictionary<HumanoidBone, int> { [HumanoidBone.Head] = 0 },
+        Expressions = new Dictionary<string, VrmExpression>(),
+        Colliders = [],
+        SpringBoneChains = []
+    };
+
+    var pose = new AvatarPose(dstDoc);
+
+    AnimationSampler.SampleInto(pose, clip, 0f, loop: false);
+    var dotRest = MathF.Abs(Quaternion.Dot(pose.LocalRotations[0], dstRest));
+    Assert(dotRest > 0.999f, $"Rest pose not preserved during VRMA retargeting (dot={dotRest}).");
+
+    pose.ResetToRestPose();
+    AnimationSampler.SampleInto(pose, clip, 1f, loop: false);
+    var expectedFlip = VrmMath.SafeNormalize(Quaternion.CreateFromAxisAngle(Vector3.UnitX, -20f * VrmMath.DegToRad) * dstRest);
+    var dotFlip = MathF.Abs(Quaternion.Dot(pose.LocalRotations[0], expectedFlip));
+    Assert(dotFlip > 0.999f, $"VRM 1.0 -> VRM 0.x VRMA forward flip mismatch (dot={dotFlip}).");
+
+    pose.ResolveMorphWeights();
+    AssertNear(pose.GetResolvedMorphWeights(0)[0], 0.75f, 1e-4f, "AnimationSampler Weights channel was not applied.");
 }
