@@ -9,8 +9,11 @@ namespace FuFuVrm;
 public sealed class AvatarPose
 {
     private readonly int[] _topologicalOrder;
+    private readonly Quaternion[] _restWorldRotations;
+    private readonly Quaternion[] _restParentWorldRotations;
     private readonly Dictionary<string, float> _expressionWeights = new(StringComparer.OrdinalIgnoreCase);
     private readonly float[][] _meshMorphWeights;
+    private readonly float[][] _animatedMorphWeights;
 
     public AvatarPose(VrmDocument document)
     {
@@ -21,8 +24,12 @@ public sealed class AvatarPose
         LocalScales = new Vector3[count];
         WorldMatrices = new Matrix4x4[count];
         _topologicalOrder = BuildTopologicalOrder(document.Nodes);
+        _restWorldRotations = new Quaternion[count];
+        _restParentWorldRotations = new Quaternion[count];
+        ComputeLocalRestRotations(document.Nodes, _topologicalOrder, _restWorldRotations, _restParentWorldRotations);
 
         _meshMorphWeights = new float[document.Meshes.Count][];
+        _animatedMorphWeights = new float[document.Meshes.Count][];
         for (var i = 0; i < document.Meshes.Count; i++)
         {
             var maxTargets = document.Meshes[i].Primitives.Count > 0
@@ -30,11 +37,32 @@ public sealed class AvatarPose
                 : 0;
             var len = Math.Max(maxTargets, document.Meshes[i].DefaultMorphWeights.Length);
             _meshMorphWeights[i] = new float[len];
+            _animatedMorphWeights[i] = new float[len];
         }
 
         RootYawRadians = document.DefaultForwardYawRadians;
         ResetToRestPose();
         EvaluateWorldMatrices();
+        RestHipsHeight = TryGetHumanoidWorldPosition(HumanoidBone.Hips, out var hipsWorld)
+            ? MathF.Abs(hipsWorld.Y)
+            : 0f;
+    }
+
+    public float RestHipsHeight { get; }
+
+    public Quaternion GetRestWorldRotation(int nodeIndex) =>
+        nodeIndex >= 0 && nodeIndex < _restWorldRotations.Length ? _restWorldRotations[nodeIndex] : Quaternion.Identity;
+
+    public Quaternion GetRestParentWorldRotation(int nodeIndex) =>
+        nodeIndex >= 0 && nodeIndex < _restParentWorldRotations.Length ? _restParentWorldRotations[nodeIndex] : Quaternion.Identity;
+
+    public void SetAnimatedMorphWeights(int meshIndex, ReadOnlySpan<float> weights, float blendWeight)
+    {
+        if (meshIndex < 0 || meshIndex >= _animatedMorphWeights.Length) return;
+        var dst = _animatedMorphWeights[meshIndex];
+        var len = Math.Min(dst.Length, weights.Length);
+        for (var i = 0; i < len; i++)
+            dst[i] = Math.Clamp(dst[i] + (weights[i] - dst[i]) * blendWeight, 0f, 1f);
     }
 
     public VrmDocument Document { get; }
@@ -61,6 +89,8 @@ public sealed class AvatarPose
             LocalRotations[i] = n.LocalRotation;
             LocalScales[i] = n.LocalScale;
         }
+        for (var m = 0; m < _animatedMorphWeights.Length; m++)
+            Array.Clear(_animatedMorphWeights[m]);
     }
 
     public void SetExpressionWeight(string expressionName, float weight)
@@ -130,10 +160,13 @@ public sealed class AvatarPose
         for (var m = 0; m < _meshMorphWeights.Length; m++)
         {
             var target = _meshMorphWeights[m];
-            Array.Clear(target);
             var defaults = Document.Meshes[m].DefaultMorphWeights;
-            for (var i = 0; i < Math.Min(target.Length, defaults.Length); i++)
-                target[i] = defaults[i];
+            var animated = _animatedMorphWeights[m];
+            for (var i = 0; i < target.Length; i++)
+            {
+                var baseW = i < defaults.Length ? defaults[i] : 0f;
+                target[i] = Math.Clamp(baseW + animated[i], 0f, 1f);
+            }
         }
 
         foreach (var (name, rawWeight) in _expressionWeights)
@@ -169,6 +202,21 @@ public sealed class AvatarPose
         }
         position = Vector3.Zero;
         return false;
+    }
+
+    private static void ComputeLocalRestRotations(
+        IReadOnlyList<VrmNode> nodes,
+        int[] topoOrder,
+        Quaternion[] worldRots,
+        Quaternion[] parentRots)
+    {
+        foreach (var idx in topoOrder)
+        {
+            var parent = nodes[idx].ParentIndex;
+            var pRot = parent >= 0 ? worldRots[parent] : Quaternion.Identity;
+            parentRots[idx] = pRot;
+            worldRots[idx] = VrmMath.SafeNormalize(pRot * nodes[idx].LocalRotation);
+        }
     }
 
     private static int[] BuildTopologicalOrder(IReadOnlyList<VrmNode> nodes)

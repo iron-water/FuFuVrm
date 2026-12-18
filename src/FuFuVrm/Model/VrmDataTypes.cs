@@ -162,6 +162,12 @@ public sealed class VrmAnimationChannel
     public required float[] InputTimes { get; init; }
     public required float[] OutputValues { get; init; }
     public int ComponentStride { get; init; }
+    public Quaternion SourceRestLocalRotation { get; init; } = Quaternion.Identity;
+    public Quaternion SourceRestWorldRotation { get; init; } = Quaternion.Identity;
+    public Quaternion SourceRestParentWorldRotation { get; init; } = Quaternion.Identity;
+    public Vector3 SourceRestLocalTranslation { get; init; } = Vector3.Zero;
+    public float SourceHipsHeight { get; init; }
+    public VrmSpecVersion SourceSpecVersion { get; init; } = VrmSpecVersion.Vrm1;
 }
 
 public sealed class VrmAnimationClip

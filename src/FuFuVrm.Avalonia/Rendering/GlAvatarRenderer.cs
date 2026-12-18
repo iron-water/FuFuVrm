@@ -44,6 +44,8 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         public required bool DynamicVertexBuffer;
         public required bool UseCpuSkinning;
         public float[]? ScratchVertices;
+        public float[]? LastMorphWeights;
+        public bool MorphDirty;
     }
 
     private readonly record struct ToonUniforms(
@@ -226,7 +228,9 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
                     IndexCount = prim.Indices.Length,
                     DynamicVertexBuffer = dynamic,
                     UseCpuSkinning = tooManyBones,
-                    ScratchVertices = dynamic ? interleaved : null
+                    ScratchVertices = dynamic ? interleaved : null,
+                    LastMorphWeights = hasMorphs ? new float[prim.MorphTargets.Count] : null,
+                    MorphDirty = hasMorphs
                 });
             }
         }
@@ -258,11 +262,20 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             GlProcTable.GL_ONE_MINUS_SRC_ALPHA);
         _procs.FrontFace(GlProcTable.GL_CCW);
 
-        // Refresh dynamic vertex buffers (morph targets or >128-bone CPU skinning).
+        // Refresh dynamic vertex buffers (morph targets with dirty check, or >128-bone CPU skinning).
         foreach (var gpu in _primitives)
         {
             if (!gpu.DynamicVertexBuffer || gpu.ScratchVertices is null) continue;
             var morphWeights = pose.GetResolvedMorphWeights(gpu.MeshIndex);
+
+            if (!gpu.UseCpuSkinning)
+            {
+                if (!gpu.MorphDirty && !HasMorphChanged(morphWeights, gpu.LastMorphWeights))
+                    continue;
+                CopyMorphCache(morphWeights, gpu.LastMorphWeights);
+                gpu.MorphDirty = false;
+            }
+
             Matrix4x4[]? cpuBones = null;
             if (gpu.UseCpuSkinning && gpu.SkinIndex >= 0)
             {
@@ -490,20 +503,58 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         return data;
     }
 
+    private static bool HasMorphChanged(ReadOnlySpan<float> current, float[]? previous)
+    {
+        if (previous is null) return false;
+        var len = Math.Min(current.Length, previous.Length);
+        for (var i = 0; i < len; i++)
+        {
+            if (MathF.Abs(current[i] - previous[i]) > 1e-5f)
+                return true;
+        }
+        for (var i = len; i < previous.Length; i++)
+        {
+            if (previous[i] > 1e-5f)
+                return true;
+        }
+        return false;
+    }
+
+    private static void CopyMorphCache(ReadOnlySpan<float> current, float[]? cache)
+    {
+        if (cache is null) return;
+        var len = Math.Min(current.Length, cache.Length);
+        current[..len].CopyTo(cache);
+        if (len < cache.Length)
+            Array.Clear(cache, len, cache.Length - len);
+    }
+
     private static void FillVertexData(VrmPrimitive prim, ReadOnlySpan<float> morphWeights, Matrix4x4[]? cpuBones, float[] dst)
     {
         var count = prim.Positions.Length;
-        var activeMorphCount = Math.Min(prim.MorphTargets.Count, morphWeights.Length);
+        var morphLimit = Math.Min(prim.MorphTargets.Count, morphWeights.Length);
+        Span<int> activeIndices = morphLimit <= 128 ? stackalloc int[morphLimit] : new int[morphLimit];
+        Span<float> activeWeights = morphLimit <= 128 ? stackalloc float[morphLimit] : new float[morphLimit];
+        var activeCount = 0;
+        for (var m = 0; m < morphLimit; m++)
+        {
+            var w = morphWeights[m];
+            if (w > 1e-4f)
+            {
+                activeIndices[activeCount] = m;
+                activeWeights[activeCount] = w;
+                activeCount++;
+            }
+        }
 
         for (var i = 0; i < count; i++)
         {
             var pos = prim.Positions[i];
             var norm = prim.Normals[i];
-            for (var m = 0; m < activeMorphCount; m++)
+            for (var a = 0; a < activeCount; a++)
             {
-                var w = morphWeights[m];
-                if (w <= 1e-4f) continue;
-                var target = prim.MorphTargets[m];
+                var w = activeWeights[a];
+                var target = prim.MorphTargets[activeIndices[a]];
                 if (i < target.PositionDeltas.Length) pos += target.PositionDeltas[i] * w;
                 if (target.NormalDeltas is not null && i < target.NormalDeltas.Length) norm += target.NormalDeltas[i] * w;
             }
@@ -525,7 +576,7 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
                 pos = Vector3.Transform(pos, skin);
                 norm = VrmMath.SafeNormalize(Vector3.TransformNormal(norm, skin), Vector3.UnitY);
             }
-            else if (activeMorphCount > 0)
+            else if (activeCount > 0)
             {
                 norm = VrmMath.SafeNormalize(norm, Vector3.UnitY);
             }
