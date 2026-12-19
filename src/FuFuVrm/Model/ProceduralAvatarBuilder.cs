@@ -426,7 +426,7 @@ public static class ProceduralAvatarBuilder
                 Title: "FuFuVrm Procedural Cyber-Idol Placeholder",
                 Version: "0.1.0",
                 Author: "FuFuVrm",
-                License: "MIT",
+                License: "https://github.com/tacticodotai/apache2.0nc",
                 SpecVersion: VrmSpecVersion.Vrm1),
             Nodes = nodes,
             RootNodeIndices = [root],

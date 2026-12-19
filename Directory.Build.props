@@ -8,6 +8,6 @@
     <Deterministic>true</Deterministic>
     <Authors>iron-water</Authors>
     <Version>0.1.0</Version>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
   </PropertyGroup>
 </Project>
