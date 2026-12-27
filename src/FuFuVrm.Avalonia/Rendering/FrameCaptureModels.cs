@@ -175,6 +175,8 @@ public sealed class FrameCaptureMaterialInfo
     public int ShadeTextureIndex { get; init; }
     public string AlphaMode { get; init; } = string.Empty;
     public float AlphaCutoff { get; init; }
+    public bool WritesDepth { get; init; }
+    public int RenderQueue { get; init; }
     public bool DoubleSided { get; init; }
     public bool IsUnlit { get; init; }
 }

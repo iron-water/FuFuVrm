@@ -114,6 +114,66 @@ internal static class SemanticIntegrationTests
             "non-hips translation was not rejected");
     }
 
+    public static void LegacyGaze()
+    {
+        const string model = """
+            {"asset":{"version":"2.0"},"nodes":[{"children":[1]},{"children":[2,3]},{},{}],
+             "extensions":{"VRM":{"humanoid":{"humanBones":[{"bone":"neck","node":0},{"bone":"head","node":1},
+                {"bone":"leftEye","node":2},{"bone":"rightEye","node":3}]},
+              "firstPerson":{"lookAtTypeName":"Bone","lookAtHorizontalInner":{"xRange":60,"yRange":12},
+                "lookAtHorizontalOuter":{"xRange":90,"yRange":15},"lookAtVerticalUp":{"xRange":40,"yRange":8},
+                "lookAtVerticalDown":{"xRange":40,"yRange":0}}}}}
+            """;
+        var pose = new AvatarPose(VrmLoader.LoadFromBytes(GlbContainer.Write(model, [])));
+        var head = Quaternion.CreateFromAxisAngle(Vector3.UnitX, .13f);
+        pose.LocalRotations[1] = head;
+        pose.ApplyAnimationLookAtDegrees(15, 10);
+        Check(pose.LocalRotations[0] == Quaternion.Identity && pose.LocalRotations[1] == head,
+            "An authored 0.x gaze must not add head or neck motion on top of a clip");
+        static Quaternion Eye(float yaw) => Quaternion.CreateFromYawPitchRoll(yaw * VrmMath.DegToRad, 2 * VrmMath.DegToRad, 0);
+        Check((pose.LocalRotations[2] - Eye(2.5f)).Length() < 1e-5f && (pose.LocalRotations[3] - Eye(3)).Length() < 1e-5f,
+            "0.x eye range or forward direction");
+        pose.ResetToRestPose();
+        pose.ApplyAnimationLookAtDegrees(0, -20);
+        Check(pose.LocalRotations[2] == Quaternion.Identity, "A disabled direction must stay disabled");
+        var expressions = model.Replace("\"Bone\"", "\"BlendShape\"").Replace("\"yRange\":15", "\"yRange\":0.6");
+        var face = new AvatarPose(VrmLoader.LoadFromBytes(GlbContainer.Write(expressions, [])));
+        face.ApplyAnimationLookAtDegrees(-45, 0);
+        Check(face.Document.LookAt.ExpressionMode && Math.Abs(face.GetAnimationExpressionWeight("lookRight") - .3f) < 1e-6f &&
+              face.LocalRotations[2] == Quaternion.Identity, "0.x expression range was interpreted as degrees");
+    }
+
+    public static void HipsParentFrames()
+    {
+        const string source = """
+            {"asset":{"version":"2.0"},"nodes":[{"children":[1],"translation":[0.2,0,0],"scale":[2,2,2]},
+             {"translation":[0,1,0]}],"buffers":[{"byteLength":16}],"bufferViews":[{"buffer":0,"byteLength":16}],
+             "accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"SCALAR"},
+                          {"bufferView":0,"byteOffset":4,"componentType":5126,"count":1,"type":"VEC3"}],
+             "animations":[{"samplers":[{"input":0,"output":1}],"channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]}],
+             "extensions":{"VRMC_vrm_animation":{"specVersion":"1.0","humanoid":{"humanBones":{"hips":{"node":1}}}}}}
+            """;
+        const string target = """
+            {"asset":{"version":"2.0"},"nodes":[{"children":[1],"translation":[0,0,0.1],"scale":[0.5,0.5,0.5]},
+             {"translation":[0,2,0.1]}],"extensions":{"VRM":{"humanoid":{"humanBones":[{"bone":"hips","node":1}]}}}}
+            """;
+        var data = new float[] { 0, .1f, .9f, .3f };
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(data.AsSpan()).ToArray();
+        var clip = VrmLoader.LoadAnimationsFromBytes(GlbContainer.Write(source, bytes)).Single();
+        var pose = new AvatarPose(VrmLoader.LoadFromBytes(GlbContainer.Write(target, [])));
+        Check(Math.Abs(pose.RestHipsHeight - 1) < 1e-5 && Math.Abs(clip.Channels.Single().SourceHipsHeight - 2) < 1e-5,
+            "Hip heights must include bind parent scales");
+        pose.RootPosition = new Vector3(3, 0, -2);
+        AnimationSampler.SampleInto(pose, clip, 0);
+        pose.EvaluateWorldMatrices();
+        // (.4,1.8,.6) at the source, half height at the target. Its own rest depth is not an extra offset.
+        Check(Vector3.Distance(pose.GetNodeWorldPosition(1), pose.RootPosition + new Vector3(.2f, .9f, .3f)) < 1e-5,
+            "VRMA hips duplicated target rest depth, root transform or forward flip");
+        var same = new AvatarPose(clip.SourceDocument!);
+        AnimationSampler.SampleInto(same, clip, 0);
+        Check(Vector3.Distance(same.LocalTranslations[1], new(.1f, .9f, .3f)) < 1e-5, "Same-rig local key was retargeted");
+    }
+
     public static void ExpressionFades()
     {
         var c = new CharacterController(ProceduralAvatarBuilder.CreateCyberIdolTestAvatar());

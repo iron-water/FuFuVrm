@@ -1,6 +1,5 @@
 using System.Numerics;
 using Avalonia.OpenGL;
-using SkiaSharp;
 
 namespace FuFuVrm.Avalonia;
 
@@ -32,6 +31,8 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
     private readonly List<int> _textures = [];
     private readonly List<GpuPrimitive> _primitives = [];
     private Matrix4x4[] _bonePalette = new Matrix4x4[ToonShaderSource.MaxGpuBones];
+    private GpuPrimitive[] _blended = [];
+    private int[] _drawQueues = [];
     private Vector3[] _drawCenters = [];
     private int[] _drawOrder = [];
     private bool _disposed;
@@ -314,6 +315,11 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
                 });
             }
         }
+
+        _blended = _primitives.Where(p => p.Plan.Pass == MaterialPass.Blend).ToArray();
+        _drawQueues = _blended.Select(p => p.Plan.RenderQueue).ToArray();
+        _drawCenters = new Vector3[_blended.Length];
+        _drawOrder = new int[_blended.Length];
     }
 
     public void Render(AvatarRuntime runtime, StageCamera camera, ToonShaderStyle style, int pixelWidth, int pixelHeight)
@@ -492,11 +498,11 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
 
     private void DrawToonBucket(GlInterface gl, AvatarPose pose, ToonShaderStyle style, bool blendPass, bool alphaToCoverage, Vector3 cameraEye)
     {
-        gl.DepthMask(blendPass ? 0 : 1);
         gl.Uniform1i(_toonLoc.AlphaToCoverage, alphaToCoverage ? 1 : 0);
 
         if (!blendPass)
         {
+            gl.DepthMask(1);
             for (var i = 0; i < _primitives.Count; i++)
             {
                 var gpu = _primitives[i];
@@ -506,20 +512,19 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             return;
         }
 
-        var count = _primitives.Count;
-        if (count == 0) return;
-        if (_drawCenters.Length < count) _drawCenters = new Vector3[count];
-        if (_drawOrder.Length < count) _drawOrder = new int[count];
-        for (var i = 0; i < count; i++)
+        if (_blended.Length == 0) return;
+        for (var i = 0; i < _blended.Length; i++)
         {
-            var gpu = _primitives[i];
+            var gpu = _blended[i];
             _drawCenters[i] = Vector3.Transform(gpu.BindSpaceCenter, pose.WorldMatrices[gpu.NodeIndex]);
         }
-        MaterialDrawOrder.SortBackToFront(_drawCenters.AsSpan(0, count), cameraEye, _drawOrder.AsSpan(0, count));
-        for (var i = 0; i < count; i++)
+        MaterialDrawOrder.SortBackToFront(_drawCenters, cameraEye, _drawOrder, _drawQueues);
+        foreach (var index in _drawOrder)
         {
-            var gpu = _primitives[_drawOrder[i]];
-            if (gpu.Plan.Pass != MaterialPass.Blend) continue;
+            var gpu = _blended[index];
+            // Some MToon meshes draw the visible surface before a tinted layer behind it,
+            // even within a single draw. Depth testing alone cannot hide that layer.
+            gl.DepthMask(gpu.Plan.WritesDepth ? 1 : 0);
             DrawToonPrimitive(gl, pose, style, gpu);
         }
     }
@@ -627,19 +632,10 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             return (_whiteTexture, new MaterialTextureProbe(textureIndex, MaterialTextureIssue.EmptyPayload, 0, 0));
         try
         {
-            using var decoded = SKBitmap.Decode(bytes);
-            var width = decoded?.Width ?? 0;
-            var height = decoded?.Height ?? 0;
-            var issue = MaterialDiagnostics.ClassifyDecodedPayload(bytes.Length, width, height);
-            if (issue != MaterialTextureIssue.None || decoded is null)
+            using var rgba = MaterialDiagnostics.DecodeTexture(bytes);
+            var issue = MaterialDiagnostics.ClassifyDecodedPayload(bytes.Length, rgba?.Width ?? 0, rgba?.Height ?? 0);
+            if (issue != MaterialTextureIssue.None || rgba is null)
                 return (_whiteTexture, new MaterialTextureProbe(textureIndex, issue, 0, 0));
-
-            using var rgba = new SKBitmap(new SKImageInfo(decoded.Width, decoded.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul));
-            if (!decoded.CopyTo(rgba, SKColorType.Rgba8888))
-            {
-                using var canvas = new SKCanvas(rgba);
-                canvas.DrawBitmap(decoded, 0, 0);
-            }
 
             var gl = _procs.Gl;
             var texId = gl.GenTexture();
@@ -856,6 +852,7 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             gl.DeleteBuffer(gpu.Ebo);
         }
         _primitives.Clear();
+        _blended = [];
 
         foreach (var tex in _textures)
         {

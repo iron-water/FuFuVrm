@@ -347,6 +347,8 @@ public static class VrmLoader
             };
             var alphaCutoff = GetFloat(mat, "alphaCutoff", 0.5f);
             var doubleSided = GetBool(mat, "doubleSided", false);
+            var transparentWithZWrite = false;
+            var renderQueue = -1;
 
             if (mat.TryGetProperty("extensions", out var exts) && exts.ValueKind == JsonValueKind.Object)
             {
@@ -357,6 +359,12 @@ public static class VrmLoader
                 {
                     // KHR_materials_unlit is the fallback for implementations without MToon.
                     isUnlit = false;
+                    if (alphaMode == VrmAlphaMode.Blend)
+                    {
+                        transparentWithZWrite = GetBool(mtoon, "transparentWithZWrite", false);
+                        var offset = GetInt(mtoon, "renderQueueOffsetNumber", 0);
+                        renderQueue = transparentWithZWrite ? 2501 + Math.Clamp(offset, 0, 9) : 3000 + Math.Clamp(offset, -9, 0);
+                    }
                     shadeColor = GetVec3(mtoon, "shadeColorFactor", Vector3.One);
                     if (mtoon.TryGetProperty("shadeMultiplyTexture", out var smt) && smt.ValueKind == JsonValueKind.Object)
                         shadeTex = GetInt(smt, "index", -1);
@@ -386,6 +394,8 @@ public static class VrmLoader
                 ShadeTextureIndex = shadeTex,
                 AlphaMode = alphaMode,
                 AlphaCutoff = alphaCutoff,
+                TransparentWithZWrite = transparentWithZWrite,
+                RenderQueue = renderQueue,
                 DoubleSided = doubleSided,
                 IsUnlit = isUnlit
             });
@@ -411,6 +421,10 @@ public static class VrmLoader
             var rimPower = existing.RimPower;
             var shadeTex = existing.ShadeTextureIndex;
             var baseTex = existing.BaseColorTextureIndex;
+            var shader = GetString(mp, "shader", "");
+            var alphaMode = existing.AlphaMode;
+            var transparentWithZWrite = shader == "VRM/UnlitTransparentZWrite";
+            if (transparentWithZWrite || shader == "VRM/UnlitTransparent") alphaMode = VrmAlphaMode.Blend;
             if (mp.TryGetProperty("textureProperties", out var tex) && tex.ValueKind == JsonValueKind.Object)
             {
                 shadeTex = GetInt(tex, "_ShadeTexture", shadeTex);
@@ -432,6 +446,14 @@ public static class VrmLoader
 
             if (mp.TryGetProperty("floatProperties", out var floats) && floats.ValueKind == JsonValueKind.Object)
             {
+                if (shader == "VRM/MToon")
+                {
+                    // VRM 0.x mode 3 is alpha blending with depth writes, not MASK or OPAQUE.
+                    var mode = GetFloat(floats, "_BlendMode", -1f);
+                    if (mode is 2f or 3f) alphaMode = VrmAlphaMode.Blend;
+                    transparentWithZWrite = alphaMode == VrmAlphaMode.Blend &&
+                        GetFloat(floats, "_ZWrite", mode == 3f ? 1f : 0f) > .5f;
+                }
                 var outlineMode = GetFloat(floats, "_OutlineWidthMode", 1f);
                 if (outlineMode < 0.5f)
                     outlineWidth = 0f;
@@ -453,10 +475,12 @@ public static class VrmLoader
                 OutlineColor = outlineColor,
                 BaseColorTextureIndex = baseTex,
                 ShadeTextureIndex = shadeTex,
-                AlphaMode = existing.AlphaMode,
+                AlphaMode = alphaMode,
                 AlphaCutoff = existing.AlphaCutoff,
+                TransparentWithZWrite = transparentWithZWrite,
+                RenderQueue = alphaMode == VrmAlphaMode.Blend ? GetInt(mp, "renderQueue", -1) : -1,
                 DoubleSided = existing.DoubleSided,
-                IsUnlit = existing.IsUnlit && GetString(mp, "shader", "") != "VRM/MToon"
+                IsUnlit = existing.IsUnlit && shader != "VRM/MToon"
             };
             idx++;
         }
@@ -1028,11 +1052,13 @@ public static class VrmLoader
         if (!vrm0.TryGetProperty("firstPerson", out var fp) || fp.ValueKind != JsonValueKind.Object)
             return new VrmLookAtSpec();
 
-        var inner = ReadDegreeOuterRange(fp, "lookAtHorizontalInner", 18f);
-        var outer = ReadDegreeOuterRange(fp, "lookAtHorizontalOuter", 22f);
-        var up = ReadDegreeOuterRange(fp, "lookAtVerticalUp", 14f);
-        var down = ReadDegreeOuterRange(fp, "lookAtVerticalDown", 14f);
-        return new VrmLookAtSpec(inner, outer, up, down);
+        // A first-person camera alone does not declare gaze. Preserve the procedural fallback there.
+        if (!fp.TryGetProperty("lookAtTypeName", out _) && !fp.TryGetProperty("lookAtHorizontalInner", out _) &&
+            !fp.TryGetProperty("lookAtHorizontalOuter", out _) && !fp.TryGetProperty("lookAtVerticalUp", out _) &&
+            !fp.TryGetProperty("lookAtVerticalDown", out _)) return new VrmLookAtSpec();
+
+        var expressions = GetString(fp, "lookAtTypeName", "Bone") == "BlendShape";
+        return ReadLookAtMaps(fp, expressions, "lookAt", "xRange", "yRange");
     }
 
     private static VrmLookAtSpec ParseVrm1LookAt(JsonElement vrm1)
@@ -1041,33 +1067,30 @@ public static class VrmLoader
             return new VrmLookAtSpec();
 
         var expressions = GetString(la, "type", "bone") == "expression";
+        return ReadLookAtMaps(la, expressions, "rangeMap", "inputMaxValue", "outputScale");
+    }
+
+    // Both formats describe linear input/output ranges. 0.x custom curve tangents are not evaluated.
+    private static VrmLookAtSpec ReadLookAtMaps(JsonElement parent, bool expressions, string prefix,
+        string inputName, string outputName)
+    {
         var fallback = expressions ? 1f : 10f;
-        float Input(string key) => la.TryGetProperty(key, out var map) && map.ValueKind == JsonValueKind.Object
-            ? Math.Clamp(GetFloat(map, "inputMaxValue", 90f), 0.0001f, 180f) : 90f;
-        return new VrmLookAtSpec(
-            ReadVrm1RangeMap(la, "rangeMapHorizontalInner", fallback),
-            ReadVrm1RangeMap(la, "rangeMapHorizontalOuter", fallback),
-            ReadVrm1RangeMap(la, "rangeMapVerticalUp", fallback),
-            ReadVrm1RangeMap(la, "rangeMapVerticalDown", fallback))
+        (float Input, float Output) Read(string direction)
+        {
+            if (!parent.TryGetProperty(prefix + direction, out var map) || map.ValueKind != JsonValueKind.Object)
+                return (90f, fallback);
+            return (Math.Clamp(GetFloat(map, inputName, 90f), .0001f, 180f),
+                Math.Clamp(GetFloat(map, outputName, fallback), 0f, 180f));
+        }
+        var inner = Read("HorizontalInner");
+        var outer = Read("HorizontalOuter");
+        var up = Read("VerticalUp");
+        var down = Read("VerticalDown");
+        return new VrmLookAtSpec(inner.Output, outer.Output, up.Output, down.Output)
         {
             ExpressionMode = expressions,
-            InputMaxDegrees = new(Input("rangeMapHorizontalInner"), Input("rangeMapHorizontalOuter"),
-                Input("rangeMapVerticalUp"), Input("rangeMapVerticalDown"))
+            InputMaxDegrees = new(inner.Input, outer.Input, up.Input, down.Input)
         };
-    }
-
-    private static float ReadDegreeOuterRange(JsonElement parent, string name, float fallback)
-    {
-        if (parent.TryGetProperty(name, out var obj) && obj.ValueKind == JsonValueKind.Object)
-            return Math.Clamp(GetFloat(obj, "yRange", fallback), 2f, 45f);
-        return fallback;
-    }
-
-    private static float ReadVrm1RangeMap(JsonElement parent, string name, float fallback)
-    {
-        if (parent.TryGetProperty(name, out var obj) && obj.ValueKind == JsonValueKind.Object)
-            return Math.Clamp(GetFloat(obj, "outputScale", fallback), 0f, 180f);
-        return fallback;
     }
 
     private static void ParseVrm0SpringBones(
@@ -1303,14 +1326,11 @@ public static class VrmLoader
         }
     }
 
-    private static (Quaternion[] WorldRots, Quaternion[] ParentWorldRots, float HipsHeight) ComputeRestOrientations(
-        List<VrmNode> nodes,
-        Dictionary<HumanoidBone, int> humanoid)
+    private static (Quaternion[] WorldRots, Quaternion[] ParentWorldRots) ComputeRestOrientations(List<VrmNode> nodes)
     {
         var count = nodes.Count;
         var worldRots = new Quaternion[count];
         var parentRots = new Quaternion[count];
-        var worldPos = new Vector3[count];
         var computed = new bool[count];
 
         void Compute(int index)
@@ -1319,24 +1339,18 @@ public static class VrmLoader
             computed[index] = true;
             var node = nodes[index];
             var pRot = Quaternion.Identity;
-            var pPos = Vector3.Zero;
             if (node.ParentIndex >= 0 && node.ParentIndex < count)
             {
                 Compute(node.ParentIndex);
                 pRot = worldRots[node.ParentIndex];
-                pPos = worldPos[node.ParentIndex];
             }
             parentRots[index] = pRot;
             worldRots[index] = VrmMath.SafeNormalize(pRot * node.LocalRotation);
-            worldPos[index] = pPos + Vector3.Transform(node.LocalTranslation, pRot);
         }
 
         for (var i = 0; i < count; i++) Compute(i);
 
-        var hipsHeight = humanoid.TryGetValue(HumanoidBone.Hips, out var hipsIdx) && hipsIdx >= 0 && hipsIdx < count
-            ? MathF.Abs(worldPos[hipsIdx].Y)
-            : 0f;
-        return (worldRots, parentRots, hipsHeight);
+        return (worldRots, parentRots);
     }
 
     private static readonly string[] VrmaPresetKeys =
@@ -1556,7 +1570,14 @@ public static class VrmLoader
         if (!root.TryGetProperty("animations", out var animArr) || animArr.ValueKind != JsonValueKind.Array)
             return clips;
 
-        var (restWorldRots, restParentRots, srcHipsHeight) = ComputeRestOrientations(nodes, humanoid);
+        var (restWorldRots, restParentRots) = ComputeRestOrientations(nodes);
+        var srcHipsHeight = 0f;
+        Matrix4x4? hipsParent = null;
+        if (humanoid.TryGetValue(HumanoidBone.Hips, out var hips) && (uint)hips < nodes.Count)
+        {
+            hipsParent = VrmMath.RestParentTransform(nodes, hips);
+            srcHipsHeight = MathF.Abs(Vector3.Transform(nodes[hips].LocalTranslation, hipsParent.Value).Y);
+        }
         var clipSpec = spec == VrmSpecVersion.GltfOnly ? VrmSpecVersion.Vrm1 : spec;
 
         var idx = 0;
@@ -1795,6 +1816,7 @@ public static class VrmLoader
                 Duration = maxDuration,
                 Channels = channels,
                 IsVrma = hasVrma,
+                SourceHipsParent = hasVrma ? hipsParent : null,
                 Diagnostics = clipDiagnostics
             });
             diagnostics.AddRange(clipDiagnostics);

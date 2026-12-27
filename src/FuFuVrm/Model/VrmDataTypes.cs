@@ -65,6 +65,10 @@ public sealed class VrmMaterial
     public int ShadeTextureIndex { get; init; } = -1;
     public VrmAlphaMode AlphaMode { get; init; } = VrmAlphaMode.Opaque;
     public float AlphaCutoff { get; init; } = 0.5f;
+    /// <summary>MToon transparent surfaces may still occlude later fragments. Does not imply a cutout.</summary>
+    public bool TransparentWithZWrite { get; init; }
+    /// <summary>Explicit transparent draw queue, or -1 for the mode's default.</summary>
+    public int RenderQueue { get; init; } = -1;
     public bool DoubleSided { get; init; }
     public bool IsUnlit { get; init; }
 }
@@ -255,6 +259,8 @@ public sealed class VrmAnimationClip
     public required IReadOnlyList<VrmAnimationChannel> Channels { get; init; }
     /// <summary>True when the source document declared <c>VRMC_vrm_animation</c>.</summary>
     public bool IsVrma { get; init; }
+    // Authored VRMA translation keys are positions in the source hips parent's frame.
+    internal Matrix4x4? SourceHipsParent { get; init; }
     /// <summary>Diagnostics collected while parsing this clip.</summary>
     public IReadOnlyList<VrmDiagnostic> Diagnostics { get; init; } = [];
     /// <summary>

@@ -131,6 +131,9 @@ public static class ToonShaderSource
                 }
             } else if ({{MaterialShaderContract.AlphaMode}} == 0) {
                 alpha = 1.0;
+            } else if (alpha <= 0.0) {
+                // A fully transparent texel must not hide later surfaces in a depth-writing blend.
+                discard;
             }
 
             vec3 n = normalize(vWorldNormal);

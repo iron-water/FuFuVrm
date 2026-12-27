@@ -73,13 +73,25 @@ public static class MaterialDiagnostics
         return MaterialTextureIssue.None;
     }
 
+    // Decode directly into straight RGBA. CopyTo(colorType) retains Skia's premultiplied
+    // alpha, which would darken translucent colors a second time in the fragment shader.
+    internal static SKBitmap? DecodeTexture(byte[] bytes)
+    {
+        using var stream = new MemoryStream(bytes, writable: false);
+        using var codec = SKCodec.Create(stream);
+        if (codec is null) return null;
+        var info = codec.Info;
+        var alpha = info.AlphaType == SKAlphaType.Opaque ? SKAlphaType.Opaque : SKAlphaType.Unpremul;
+        return SKBitmap.Decode(codec, new SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, alpha));
+    }
+
     public static MaterialTextureProbe ProbeTexture(int textureIndex, VrmTextureImage? image)
     {
         if (image is null || image.EncodedBytes.Length == 0)
             return new MaterialTextureProbe(textureIndex, MaterialTextureIssue.EmptyPayload, 0, 0);
         try
         {
-            using var decoded = SKBitmap.Decode(image.EncodedBytes);
+            using var decoded = DecodeTexture(image.EncodedBytes);
             var width = decoded?.Width ?? 0;
             var height = decoded?.Height ?? 0;
             return new MaterialTextureProbe(

@@ -37,6 +37,8 @@ public static class MaterialDiff
         if (before.AlphaMode != after.AlphaMode)
             deltas.Add(new MaterialFieldDelta("AlphaMode", before.AlphaMode.ToString(), after.AlphaMode.ToString()));
         AddFloat(deltas, "AlphaCutoff", before.AlphaCutoff, after.AlphaCutoff, tolerance);
+        AddBool(deltas, "TransparentWithZWrite", before.TransparentWithZWrite, after.TransparentWithZWrite);
+        AddInt(deltas, "RenderQueue", before.RenderQueue, after.RenderQueue);
         AddBool(deltas, "DoubleSided", before.DoubleSided, after.DoubleSided);
         AddBool(deltas, "IsUnlit", before.IsUnlit, after.IsUnlit);
         return deltas;

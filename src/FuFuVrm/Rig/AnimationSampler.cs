@@ -133,8 +133,8 @@ public static class AnimationSampler
                     }
                     // Embedded tracks already use the target's local space. Across rigs use the
                     // rest metadata baked into each humanoid track, including standalone clips.
-                    var retarget = !ReferenceEquals(clip.SourceDocument, pose.Document);
-                    ApplyNodeChannel(pose, ch, mappedNode, i0, i1, alpha, dt, stride, blendWeight, diagnostics, retarget);
+                    var source = ReferenceEquals(clip.SourceDocument, pose.Document) ? null : clip;
+                    ApplyNodeChannel(pose, ch, mappedNode, i0, i1, alpha, dt, stride, blendWeight, diagnostics, source);
                     break;
                 }
 
@@ -180,7 +180,7 @@ public static class AnimationSampler
         int stride,
         float blendWeight,
         ICollection<VrmDiagnostic>? diagnostics,
-        bool retarget = false)
+        VrmAnimationClip? source = null)
     {
         var flipForward = (ch.SourceSpecVersion == VrmSpecVersion.Vrm0) != (pose.Document.Metadata.SpecVersion == VrmSpecVersion.Vrm0);
         switch (ch.Path)
@@ -189,14 +189,25 @@ public static class AnimationSampler
             {
                 var v = SampleVec3(ch, i0, i1, alpha, dt);
                 if (!VrmMath.IsFinite(v)) break;
-                if (retarget && ch.TargetHumanoidBone == HumanoidBone.Hips)
+                if (source is not null && ch.TargetHumanoidBone == HumanoidBone.Hips)
                 {
-                    var delta = Vector3.Transform(v - ch.SourceRestLocalTranslation, ch.SourceRestParentWorldRotation);
-                    if (flipForward) delta = new Vector3(-delta.X, delta.Y, -delta.Z);
-                    if (ch.SourceHipsHeight > 1e-3f && pose.RestHipsHeight > 1e-3f)
-                        delta *= pose.RestHipsHeight / ch.SourceHipsHeight;
-                    var inverse = Quaternion.Inverse(pose.GetRestParentWorldRotation(nodeIdx));
-                    v = pose.Document.Nodes[nodeIdx].LocalTranslation + Vector3.Transform(delta, inverse);
+                    var hasHeight = ch.SourceHipsHeight > 1e-3f && pose.RestHipsHeight > 1e-3f;
+                    var ratio = hasHeight ? pose.RestHipsHeight / ch.SourceHipsHeight : 1f;
+                    var axis = flipForward ? new Vector3(-1, 1, -1) : Vector3.One;
+                    if (hasHeight && source.SourceHipsParent is { } fromParent && pose.InverseRestHipsParent is { } intoParent)
+                    {
+                        // A file VRMA track drives the normalized hips position, not a displacement
+                        // on top of the target's rest X/Z. Exclude live root transforms on both sides.
+                        var position = Vector3.Transform(v, fromParent) * axis * ratio;
+                        v = Vector3.Transform(position, intoParent);
+                    }
+                    else
+                    {
+                        // Standalone channels and degenerate rigs only have rest-relative metadata.
+                        var delta = Vector3.Transform(v - ch.SourceRestLocalTranslation, ch.SourceRestParentWorldRotation);
+                        var inverse = Quaternion.Inverse(pose.GetRestParentWorldRotation(nodeIdx));
+                        v = pose.Document.Nodes[nodeIdx].LocalTranslation + Vector3.Transform(delta * axis * ratio, inverse);
+                    }
                 }
                 var current = pose.LocalTranslations[nodeIdx];
                 var blended = VrmMath.IsFinite(current) ? Vector3.Lerp(current, v, blendWeight) : v;
@@ -216,7 +227,7 @@ public static class AnimationSampler
             {
                 var q = SampleQuaternion(ch, i0, i1, alpha, dt);
                 if (!VrmMath.IsRotation(q)) break;
-                if (retarget)
+                if (source is not null)
                 {
                     var delta = VrmMath.SafeNormalize(ch.SourceRestParentWorldRotation * q * Quaternion.Inverse(ch.SourceRestWorldRotation));
                     if (flipForward) delta = new Quaternion(-delta.X, delta.Y, -delta.Z, delta.W);

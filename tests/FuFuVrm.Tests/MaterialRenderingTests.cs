@@ -104,6 +104,8 @@ internal static class MaterialRenderingTests
             Check(toonF.Contains("in vec4 vColor;", StringComparison.Ordinal), "Toon fragment shader must consume vertex color.");
             Check(toonF.Contains("vec4 albedo = tex * uBaseColor * vColor;", StringComparison.Ordinal),
                 "Base color must fold texture, baseColorFactor and COLOR_0.");
+            Check(Regex.IsMatch(toonF, @"else if \(alpha <= 0\.0\)\s*\{\s*(?://[^\n]*\s*)?discard;"),
+                "Zero-alpha blend fragments must not occlude later surfaces through depth writes.");
             Check(toonF.Contains("uniform sampler2D uShadeTex;", StringComparison.Ordinal),
                 "Toon fragment shader must declare the MToon shade texture sampler.");
             Check(toonF.Contains("if (uUseShadeTexture != 0)", StringComparison.Ordinal)
@@ -351,6 +353,42 @@ internal static class MaterialRenderingTests
 
         var empty = MaterialDrawOrder.SortBackToFront(ReadOnlySpan<Vector3>.Empty, Vector3.Zero);
         Check(empty.Length == 0, "Empty input must yield an empty order.");
+    }
+
+    public static void TransparentDepth()
+    {
+        const string legacy = """
+            {"asset":{"version":"2.0"},"nodes":[{}],"materials":[{}, {"alphaMode":"BLEND"}, {}, {}, {"alphaMode":"BLEND"}],
+             "extensions":{"VRM":{"materialProperties":[
+                {"shader":"VRM/MToon","renderQueue":2504,"floatProperties":{"_BlendMode":3}},
+                {"shader":"VRM/MToon","renderQueue":3000,"floatProperties":{"_BlendMode":2,"_ZWrite":0}},
+                {"shader":"VRM/UnlitTransparentZWrite","renderQueue":-1},
+                {"shader":"VRM/MToon","floatProperties":{"_BlendMode":3,"_ZWrite":0}},
+                {"shader":"VRM/MToon","floatProperties":{"_ZWrite":1}}
+             ]}}}
+            """;
+        const string current = """
+            {"asset":{"version":"2.0"},"nodes":[{}],"materials":[
+              {"alphaMode":"BLEND","extensions":{"VRMC_materials_mtoon":{"transparentWithZWrite":true,"renderQueueOffsetNumber":4}}},
+              {"alphaMode":"BLEND","extensions":{"VRMC_materials_mtoon":{"renderQueueOffsetNumber":-2}}},
+              {"alphaMode":"MASK","extensions":{"VRMC_materials_mtoon":{"transparentWithZWrite":true}}},
+              {"alphaMode":"BLEND"}]}
+            """;
+        static MaterialRenderPlan[] Load(string json) => VrmLoader.LoadFromBytes(GlbContainer.Write(json, [])).Materials
+            .Select((m, i) => MaterialPlan.Resolve(m, i, Array.Empty<MaterialTextureProbe>())).ToArray();
+        var a = Load(legacy);
+        Check(a.All(p => p.Pass == MaterialPass.Blend && !p.DrawsOutline), "Depth-writing transparency became a cutout");
+        Check(a.Select(p => p.WritesDepth).SequenceEqual([true, false, true, false, true]), "0.x ZWrite routing");
+        Check(a.Select(p => p.RenderQueue).SequenceEqual([2504, 3000, 2501, 3000, 2501]), "0.x queue/defaults");
+        var b = Load(current);
+        Check(b[0] is { Pass: MaterialPass.Blend, WritesDepth: true, RenderQueue: 2505 } &&
+              b[1] is { Pass: MaterialPass.Blend, WritesDepth: false, RenderQueue: 2998 } &&
+              b[2] is { Pass: MaterialPass.Opaque, WritesDepth: true, RenderQueue: 2450 } &&
+              b[3] is { Pass: MaterialPass.Blend, WritesDepth: false, RenderQueue: 3000 }, "1.0 queues or plain glTF routing");
+        Span<int> order = stackalloc int[5];
+        MaterialDrawOrder.SortBackToFront([new(0,0,9), new(0,0,1), new(0,0,2), new(0,0,2), new(0,0,5)],
+            Vector3.Zero, order, [3000, 2501, 2501, 2501, 2999]);
+        Check(order.SequenceEqual([2, 3, 1, 4, 0]), "Queue takes precedence over distance, then stable back-to-front");
     }
 
     private static void MaterialDiffChecks()

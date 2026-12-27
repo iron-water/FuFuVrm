@@ -50,12 +50,16 @@ public sealed class AvatarPose
         RootYawRadians = document.DefaultForwardYawRadians;
         ResetToRestPose();
         EvaluateWorldMatrices();
-        RestHipsHeight = TryGetHumanoidWorldPosition(HumanoidBone.Hips, out var hipsWorld)
-            ? MathF.Abs(hipsWorld.Y)
-            : 0f;
+        if (document.TryGetHumanoidNode(HumanoidBone.Hips, out var hips) && (uint)hips < count)
+        {
+            var parent = VrmMath.RestParentTransform(document.Nodes, hips);
+            RestHipsHeight = MathF.Abs(Vector3.Transform(document.Nodes[hips].LocalTranslation, parent).Y);
+            if (Matrix4x4.Invert(parent, out var inverse)) InverseRestHipsParent = inverse;
+        }
     }
 
     public float RestHipsHeight { get; }
+    internal Matrix4x4? InverseRestHipsParent { get; }
 
     public Quaternion GetRestWorldRotation(int nodeIndex) =>
         nodeIndex >= 0 && nodeIndex < _restWorldRotations.Length ? _restWorldRotations[nodeIndex] : Quaternion.Identity;
@@ -320,13 +324,16 @@ public sealed class AvatarPose
         }
         else
         {
-            var scale = weight * _lookAtOverrideFactor;
+            var scale = weight * _lookAtOverrideFactor * VrmMath.DegToRad;
+            // Pitch is positive up, while the rig's forward axis is -Z in VRM 0.x and +Z in 1.0.
+            var pitch = (Document.Metadata.SpecVersion == VrmSpecVersion.Vrm0 ? vertical : -vertical) * scale;
             void RotateEye(HumanoidBone bone, float horizontal)
             {
                 if (!Document.TryGetHumanoidNode(bone, out var index)) return;
-                var q = Quaternion.CreateFromYawPitchRoll(horizontal * scale * VrmMath.DegToRad,
-                    -vertical * scale * VrmMath.DegToRad, 0);
-                LocalRotations[index] = VrmMath.SafeNormalize(LocalRotations[index] * q);
+                var q = Quaternion.CreateFromYawPitchRoll(horizontal * scale, pitch, 0);
+                var parent = GetRestParentWorldRotation(index);
+                var localDelta = Quaternion.Inverse(parent) * q * parent;
+                LocalRotations[index] = VrmMath.SafeNormalize(localDelta * LocalRotations[index]);
             }
             RotateEye(HumanoidBone.LeftEye, yawDegrees > 0 ? outer : inner);
             RotateEye(HumanoidBone.RightEye, yawDegrees > 0 ? inner : outer);

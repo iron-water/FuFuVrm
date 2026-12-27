@@ -33,7 +33,11 @@ public sealed record MaterialRenderPlan(
     bool DrawsOutline,
     bool UsesShadeTexture,
     MaterialTextureSlot BaseColor,
-    MaterialTextureSlot Shade);
+    MaterialTextureSlot Shade)
+{
+    public bool WritesDepth { get; init; } = Pass == MaterialPass.Opaque;
+    public int RenderQueue { get; init; } = Pass == MaterialPass.Blend ? 3000 : 2000;
+}
 
 public static class MaterialPlan
 {
@@ -45,6 +49,17 @@ public static class MaterialPlan
 
     public static MaterialPass ResolvePass(VrmAlphaMode alphaMode) =>
         alphaMode == VrmAlphaMode.Blend ? MaterialPass.Blend : MaterialPass.Opaque;
+
+    public static bool WritesDepth(VrmMaterial material) =>
+        material.AlphaMode != VrmAlphaMode.Blend || material.TransparentWithZWrite;
+
+    public static int ResolveQueue(VrmMaterial material) => material.AlphaMode switch
+    {
+        VrmAlphaMode.Mask => 2450,
+        VrmAlphaMode.Blend when material.RenderQueue is >= 2501 and <= 5000 => material.RenderQueue,
+        VrmAlphaMode.Blend => material.TransparentWithZWrite ? 2501 : 3000,
+        _ => 2000
+    };
 
     /// <summary>
     /// Inverted-hull outlines are only drawn for opaque/masked materials with a non-zero outline factor;
@@ -87,7 +102,11 @@ public static class MaterialPlan
             ShouldDrawOutline(material),
             usesShadeTexture,
             baseSlot,
-            shadeSlot);
+            shadeSlot)
+        {
+            WritesDepth = WritesDepth(material),
+            RenderQueue = ResolveQueue(material)
+        };
     }
 
     private static MaterialTextureSlot ResolveSlot(int textureIndex, IReadOnlyList<MaterialTextureProbe> probes)

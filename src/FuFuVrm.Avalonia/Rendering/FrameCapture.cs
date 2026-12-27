@@ -260,6 +260,8 @@ internal static class FrameCaptureSceneBuilder
                 ShadeTextureIndex = material.ShadeTextureIndex,
                 AlphaMode = material.AlphaMode.ToString(),
                 AlphaCutoff = material.AlphaCutoff,
+                WritesDepth = MaterialPlan.WritesDepth(material),
+                RenderQueue = MaterialPlan.ResolveQueue(material),
                 DoubleSided = material.DoubleSided,
                 IsUnlit = material.IsUnlit
             });

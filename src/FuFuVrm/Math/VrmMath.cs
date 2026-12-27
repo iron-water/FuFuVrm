@@ -24,6 +24,20 @@ public static class VrmMath
             * Matrix4x4.CreateTranslation(translation);
     }
 
+    // Bind-space only: do not include the viewer's root yaw, scale, or live locomotion.
+    internal static Matrix4x4 RestParentTransform(IReadOnlyList<VrmNode> nodes, int nodeIndex)
+    {
+        var transform = Matrix4x4.Identity;
+        var parent = nodes[nodeIndex].ParentIndex;
+        for (var depth = 0; (uint)parent < nodes.Count && depth < nodes.Count; depth++)
+        {
+            var node = nodes[parent];
+            transform *= ComposeTrs(node.LocalTranslation, node.LocalRotation, node.LocalScale);
+            parent = node.ParentIndex;
+        }
+        return transform;
+    }
+
     public static Quaternion SafeNormalize(Quaternion q)
     {
         var lenSq = q.LengthSquared();

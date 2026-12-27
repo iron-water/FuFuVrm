@@ -3,10 +3,8 @@ using System.Numerics;
 namespace FuFuVrm.Avalonia;
 
 /// <summary>
-/// Back-to-front ordering for the alpha-blended material bucket. The GPU renderer previously drew
-/// blend primitives in upload order, so overlapping transparent surfaces (hair, skirts, veils) could
-/// composite in the wrong order. Sorting by primitive centroid distance fixes the common case; ties
-/// keep the original upload order so results are deterministic across frames.
+/// Alpha-blended primitives draw in ascending render queue, then far to near within a queue.
+/// Equal distances keep upload order. This does not reorder triangles inside a primitive.
 /// </summary>
 public static class MaterialDrawOrder
 {
@@ -21,9 +19,15 @@ public static class MaterialDrawOrder
     /// Writes a permutation of <c>0..worldCenters.Length-1</c> into <paramref name="order"/> sorted by
     /// descending squared distance to <paramref name="cameraPosition"/> (farthest first, stable ties).
     /// </summary>
-    public static void SortBackToFront(ReadOnlySpan<Vector3> worldCenters, Vector3 cameraPosition, Span<int> order)
+    public static void SortBackToFront(ReadOnlySpan<Vector3> worldCenters, Vector3 cameraPosition, Span<int> order) =>
+        SortBackToFront(worldCenters, cameraPosition, order, default);
+
+    public static void SortBackToFront(ReadOnlySpan<Vector3> worldCenters, Vector3 cameraPosition,
+        Span<int> order, ReadOnlySpan<int> renderQueues)
     {
         var count = worldCenters.Length;
+        if (!renderQueues.IsEmpty && renderQueues.Length != count)
+            throw new ArgumentException("Supply one queue per center or an empty span.", nameof(renderQueues));
         if (order.Length < count)
             throw new ArgumentException("Order buffer is smaller than the center list.", nameof(order));
 
@@ -38,8 +42,9 @@ public static class MaterialDrawOrder
             while (j >= 0)
             {
                 var candidate = order[j];
-                var candidateDistance = Vector3.DistanceSquared(worldCenters[candidate], cameraPosition);
-                if (candidateDistance >= currentDistance) break;
+                var queueOrder = renderQueues.IsEmpty ? 0 : renderQueues[candidate].CompareTo(renderQueues[current]);
+                if (queueOrder < 0 || (queueOrder == 0 && Vector3.DistanceSquared(worldCenters[candidate], cameraPosition) >= currentDistance))
+                    break;
                 order[j + 1] = candidate;
                 j--;
             }
