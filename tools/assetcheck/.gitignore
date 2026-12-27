@@ -1,0 +1,10 @@
+# Generated artifacts, local dependency trees and local outputs never get tracked.
+node_modules/
+.deps/
+.npm-cache/
+out/
+*.vrm
+*.vrma
+*.glb
+*.png
+*.log

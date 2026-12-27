@@ -8,6 +8,7 @@ namespace FuFuVrm;
 public sealed class ExpressionController
 {
     private readonly Dictionary<string, float> _currentWeights = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, float> _speechWeights = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, float> _manualOverrides = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _aliases = new(StringComparer.OrdinalIgnoreCase);
 
@@ -17,9 +18,17 @@ public sealed class ExpressionController
     private float _elapsed;
     private float _nextBlinkIn = 2.9f;
     private float _blinkTimer = -1f;
+    private float _blendSharpness = 12f;
 
     public bool EnableAutoBlink { get; set; } = true;
-    public float BlendSharpness { get; set; } = 12f;
+    public float BlendSharpness
+    {
+        get => _blendSharpness;
+        set
+        {
+            if (float.IsFinite(value)) _blendSharpness = value;
+        }
+    }
     public CharacterMood BaseMood => _baseMood;
     public CharacterMood EffectiveMood => _transientMood ?? _baseMood;
 
@@ -35,13 +44,14 @@ public sealed class ExpressionController
 
     public void TriggerTransientMood(CharacterMood mood, float durationSeconds)
     {
+        if (!float.IsFinite(durationSeconds)) return;
         _transientMood = mood;
         _transientRemaining = MathF.Max(0.05f, durationSeconds);
     }
 
     public void SetManualOverride(string expressionName, float weight)
     {
-        if (string.IsNullOrWhiteSpace(expressionName)) return;
+        if (string.IsNullOrWhiteSpace(expressionName) || !float.IsFinite(weight)) return;
         var w = Math.Clamp(weight, 0f, 1f);
         if (w <= 1e-4f) _manualOverrides.Remove(expressionName);
         else _manualOverrides[expressionName] = w;
@@ -50,16 +60,30 @@ public sealed class ExpressionController
     public void ClearManualOverrides() => _manualOverrides.Clear();
 
     public float GetWeight(string expressionName) =>
-        _currentWeights.TryGetValue(expressionName, out var w) ? w : 0f;
+        MathF.Max(_currentWeights.GetValueOrDefault(expressionName), _speechWeights.GetValueOrDefault(expressionName));
+
+    /// <summary>
+    /// Reads the pose-level resolved weight for an expression (combines the host controller layer with
+    /// VRMA animation channels and applies VRM 1.0 binary / override rules).
+    /// </summary>
+    public float GetResolvedWeight(AvatarPose pose, string expressionName)
+    {
+        ArgumentNullException.ThrowIfNull(pose);
+        return pose.GetResolvedExpressionWeight(ResolveAlias(expressionName));
+    }
 
     public void StepAndApply(AvatarPose pose, float deltaSeconds, LipSyncController? lipSync = null)
     {
-        if (deltaSeconds <= 0f) return;
-        _elapsed += deltaSeconds;
+        ArgumentNullException.ThrowIfNull(pose);
+        if (!float.IsFinite(deltaSeconds) || deltaSeconds <= 0f) return;
+        var nextElapsed = _elapsed + deltaSeconds;
+        if (!float.IsFinite(nextElapsed)) return;
+        _elapsed = nextElapsed;
 
         if (_transientMood is not null)
         {
-            _transientRemaining -= deltaSeconds;
+            var remaining = _transientRemaining - deltaSeconds;
+            _transientRemaining = float.IsFinite(remaining) ? remaining : 0f;
             if (_transientRemaining <= 0f)
             {
                 _transientMood = null;
@@ -75,6 +99,8 @@ public sealed class ExpressionController
             targets[ResolveAlias(name)] = w;
 
         // Auto blink (suppressed slightly during Sleepy/Happy closed-eye moods so eyelids don't over-collapse).
+        if (!float.IsFinite(_nextBlinkIn)) _nextBlinkIn = 2.9f;
+        if (!float.IsFinite(_blinkTimer)) _blinkTimer = -1f;
         var blink = UpdateAutoBlink(deltaSeconds);
         if (blink > 1e-4f && EffectiveMood != CharacterMood.Sleepy)
         {
@@ -82,23 +108,36 @@ public sealed class ExpressionController
             targets[blinkKey] = MathF.Max(targets.GetValueOrDefault(blinkKey), blink);
         }
 
-        // Merge live lip-sync vowel channels (aa / ih / ou / ee / oh).
-        if (lipSync is not null)
+        foreach (var key in targets.Keys.ToArray())
         {
-            lipSync.CopyTo(targets, ResolveAlias);
+            var value = targets[key];
+            if (!float.IsFinite(value))
+            {
+                targets.Remove(key);
+                continue;
+            }
+            var clamped = Math.Clamp(value, 0f, 1f);
+            if (clamped <= 1e-5f) targets.Remove(key);
+            else targets[key] = clamped;
         }
 
         // Smoothly damp all active and fading channels.
-        var factor = VrmMath.ExpDampFactor(BlendSharpness, deltaSeconds);
+        var sharpness = float.IsFinite(_blendSharpness) ? _blendSharpness : 12f;
+        var factor = VrmMath.ExpDampFactor(sharpness, deltaSeconds);
+        if (!float.IsFinite(factor)) factor = 1f;
+        factor = Math.Clamp(factor, 0f, 1f);
         var keys = new HashSet<string>(_currentWeights.Keys, StringComparer.OrdinalIgnoreCase);
         keys.UnionWith(targets.Keys);
 
-        pose.ClearExpressions();
+        pose.ClearHostExpressionWeights();
         foreach (var key in keys)
         {
             var cur = _currentWeights.GetValueOrDefault(key);
+            if (!float.IsFinite(cur)) cur = 0f;
             var dst = targets.GetValueOrDefault(key);
+            if (!float.IsFinite(dst)) dst = 0f;
             var next = cur + (dst - cur) * factor;
+            if (!float.IsFinite(next)) next = dst;
             if (next < 0.002f && dst <= 0.002f)
             {
                 _currentWeights.Remove(key);
@@ -109,6 +148,15 @@ public sealed class ExpressionController
                 pose.SetExpressionWeight(key, next);
             }
         }
+
+        // LipSyncController already shapes attack/release and snaps to the actual cursor on a
+        // seek. Filtering it again with mood history would restore the previous vowel after a
+        // jump. Combine the two independent outputs, including aliases shared with a mood.
+        _speechWeights.Clear();
+        if (lipSync is null) return;
+        lipSync.CopyTo(_speechWeights, ResolveAlias);
+        foreach (var key in _speechWeights.Keys)
+            pose.SetExpressionWeight(key, GetWeight(key));
     }
 
     private string ResolveAlias(string name) =>
@@ -155,7 +203,9 @@ public sealed class ExpressionController
             if (_nextBlinkIn <= 0f)
             {
                 _blinkTimer = 0f;
-                var frac = MathF.Abs(MathF.Sin(_elapsed * 12.9898f) * 43758.5453f) % 1f;
+                var seeded = MathF.Sin(_elapsed * 12.9898f) * 43758.5453f;
+                var frac = float.IsFinite(seeded) ? MathF.Abs(seeded) % 1f : 0f;
+                if (!float.IsFinite(frac)) frac = 0f;
                 _nextBlinkIn = 2.6f + frac * 2.8f;
             }
             return 0f;
@@ -170,6 +220,7 @@ public sealed class ExpressionController
         }
 
         var phase = _blinkTimer / blinkDuration;
+        if (!float.IsFinite(phase)) return 0f;
         return Math.Clamp(phase < 0.45f ? phase / 0.45f : (1f - phase) / 0.55f, 0f, 1f);
     }
 }

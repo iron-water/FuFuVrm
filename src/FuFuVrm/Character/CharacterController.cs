@@ -1,10 +1,10 @@
 using System.Numerics;
+using System.Security.Cryptography;
 
 namespace FuFuVrm;
 
 /// <summary>
-/// High-level, host-agnostic character facade consumed by desktop pets (e.g. FUFU),
-/// AI bots, launchers, or interactive installers without touching low-level rig internals.
+/// High-level, host-agnostic character facade for driving characters without touching rig internals.
 /// </summary>
 public interface ICharacterController
 {
@@ -63,6 +63,8 @@ public sealed class CharacterController : ICharacterController
 
         // Wire layered mixer + expression stack + lip-sync into AvatarRuntime's simulation loop.
         Runtime.AttachSubsystems(MotionMixer, Expressions, LipSync);
+        Drive = new AvatarDrive(Runtime, LipSync);
+        Runtime.Drive = Drive;
     }
 
     public AvatarRuntime Runtime { get; }
@@ -70,18 +72,34 @@ public sealed class CharacterController : ICharacterController
     public ExpressionController Expressions { get; }
     public LipSyncController LipSync { get; }
 
+    public AvatarDrive Drive { get; }
+    public CharacterAssetReport AssetReport { get; private set; } = new(null, null, false, []);
     public IReadOnlyDictionary<string, VrmAnimationClip> RegisteredSlots => _clipSlots;
 
-    public static CharacterController LoadFromManifest(string manifestPath)
+    /// <summary>Compatibility loader. Inspect AssetReport for fallback and omitted slots.</summary>
+    public static CharacterController LoadFromManifest(string manifestPath) => LoadManifest(manifestPath, false);
+
+    /// <summary>Never substitutes a procedural model or silently drops a declared animation slot.</summary>
+    public static CharacterController LoadFromManifestStrict(string manifestPath) => LoadManifest(manifestPath, true);
+
+    private static CharacterController LoadManifest(string manifestPath, bool strict)
     {
         var fullManifestPath = Path.GetFullPath(manifestPath);
         var dir = Path.GetDirectoryName(fullManifestPath) ?? Environment.CurrentDirectory;
         var manifest = CharacterAssetManifest.LoadFromFile(fullManifestPath);
         var modelFile = manifest.ResolveRelativePath(dir, manifest.ModelPath);
 
-        var doc = !string.IsNullOrWhiteSpace(modelFile) && File.Exists(modelFile)
-            ? VrmLoader.LoadFromFile(modelFile)
-            : ProceduralAvatarBuilder.CreateCyberIdolTestAvatar();
+        if (manifest.SchemaVersion != 1 || !float.IsFinite(manifest.Scale) || !float.IsFinite(manifest.DefaultYawDegrees)
+            || manifest.AnimationSlots is null)
+            throw new InvalidDataException("Unsupported or invalid character manifest.");
+        var warnings = new List<string>();
+        var bytes = File.Exists(modelFile) ? File.ReadAllBytes(modelFile) : null;
+        if (bytes is null)
+        {
+            if (strict) throw new FileNotFoundException("Manifest model not found.", modelFile);
+            warnings.Add($"Model not found: '{modelFile}'. Using procedural placeholder.");
+        }
+        var doc = bytes is null ? ProceduralAvatarBuilder.CreateCyberIdolTestAvatar() : VrmLoader.LoadFromBytes(bytes);
 
         var controller = new CharacterController(doc);
         controller.Runtime.Pose.RootScale = Math.Clamp(manifest.Scale, 0.05f, 10f);
@@ -91,12 +109,19 @@ public sealed class CharacterController : ICharacterController
         foreach (var (slot, relPath) in manifest.AnimationSlots)
         {
             var clipPath = manifest.ResolveRelativePath(dir, relPath);
-            if (!File.Exists(clipPath)) continue;
-            var clips = VrmLoader.LoadAnimationsFromFile(clipPath);
-            if (clips.Count > 0)
-                controller.RegisterClipSlot(slot, clips[0]);
+            var clips = File.Exists(clipPath) ? VrmLoader.LoadAnimationsFromFile(clipPath) : null;
+            if (clips is null || clips.Count == 0 || clips[0].Channels.Count == 0)
+            {
+                var reason = $"No playable animation for slot '{slot}' at '{clipPath}'.";
+                if (strict) throw new InvalidDataException(reason);
+                warnings.Add(reason);
+                continue;
+            }
+            controller.RegisterClipSlot(slot, clips[0]);
         }
 
+        controller.AssetReport = new(bytes is null ? null : modelFile,
+            bytes is null ? null : Convert.ToHexStringLower(SHA256.HashData(bytes)), bytes is null, warnings.AsReadOnly());
         return controller;
     }
 
@@ -109,14 +134,15 @@ public sealed class CharacterController : ICharacterController
 
     public bool TryPlayBaseSlot(string slotName, float fadeSeconds = 0.25f, bool loop = true, float speed = 1f)
     {
-        if (!_clipSlots.TryGetValue(slotName, out var clip)) return false;
+        if (!float.IsFinite(fadeSeconds) || !float.IsFinite(speed) || !_clipSlots.TryGetValue(slotName, out var clip)) return false;
         MotionMixer.CrossFadeBase(clip, fadeSeconds, loop, speed);
         return true;
     }
 
     public bool TryPlayOverlaySlot(string slotName, float fadeInSeconds = 0.12f, float fadeOutSeconds = 0.20f, float speed = 1f)
     {
-        if (!_clipSlots.TryGetValue(slotName, out var clip)) return false;
+        if (!float.IsFinite(fadeInSeconds) || !float.IsFinite(fadeOutSeconds) || !float.IsFinite(speed)
+            || !_clipSlots.TryGetValue(slotName, out var clip)) return false;
         MotionMixer.PlayOverlayOneShot(clip, fadeInSeconds, fadeOutSeconds, speed);
         return true;
     }
@@ -158,7 +184,7 @@ public sealed class CharacterController : ICharacterController
 
     public void SetSpeechAmplitude(float amplitude) => LipSync.SetAudioAmplitude(amplitude);
 
-    public void StopSpeech() => LipSync.StopSpeaking();
+    public void StopSpeech() => Drive.StopSpeech();
 
     public void SetMovementVelocity(Vector3 velocity) => Runtime.ExternalVelocity = velocity;
 

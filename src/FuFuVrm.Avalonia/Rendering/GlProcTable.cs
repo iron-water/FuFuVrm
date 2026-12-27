@@ -12,6 +12,7 @@ internal sealed class GlProcTable
     public const int GL_COLOR_BUFFER_BIT = 0x00004000;
     public const int GL_DEPTH_BUFFER_BIT = 0x00000100;
     public const int GL_TRIANGLES = 0x0004;
+    public const int GL_TRIANGLE_STRIP = 0x0005;
     public const int GL_UNSIGNED_BYTE = 0x1401;
     public const int GL_UNSIGNED_INT = 0x1405;
     public const int GL_FLOAT = 0x1406;
@@ -25,8 +26,11 @@ internal sealed class GlProcTable
     public const int GL_ONE = 1;
     public const int GL_SRC_ALPHA = 0x0302;
     public const int GL_ONE_MINUS_SRC_ALPHA = 0x0303;
+    public const int GL_SAMPLE_ALPHA_TO_COVERAGE = 0x809E;
+    public const int GL_SAMPLE_ALPHA_TO_ONE = 0x8091;
     public const int GL_TEXTURE_2D = 0x0DE1;
     public const int GL_TEXTURE0 = 0x84C0;
+    public const int GL_TEXTURE1 = 0x84C1;
     public const int GL_RGBA = 0x1908;
     public const int GL_TEXTURE_MIN_FILTER = 0x2801;
     public const int GL_TEXTURE_MAG_FILTER = 0x2800;
@@ -96,6 +100,28 @@ internal sealed class GlProcTable
         && _cullFace is not null
         && _uniform3f is not null
         && _uniform4f is not null;
+
+    /// <summary>
+    /// Procs the renderer calls unconditionally. Previously only a subset was checked, so a missing
+    /// glBlendFuncSeparate / glBufferSubData / glGenerateMipmap silently produced unblended, stale or
+    /// black (incomplete mip chain) output while still reporting "GPU NPR Ready".
+    /// </summary>
+    public IReadOnlyList<string> MissingRequiredProcs
+    {
+        get
+        {
+            var missing = new List<string>();
+            if (_cullFace is null) missing.Add("glCullFace");
+            if (_frontFace is null) missing.Add("glFrontFace");
+            if (_blendFuncSeparate is null) missing.Add("glBlendFuncSeparate");
+            if (_uniform2f is null) missing.Add("glUniform2f");
+            if (_uniform3f is null) missing.Add("glUniform3f");
+            if (_uniform4f is null) missing.Add("glUniform4f");
+            if (_bufferSubData is null) missing.Add("glBufferSubData");
+            if (_generateMipmap is null) missing.Add("glGenerateMipmap");
+            return missing;
+        }
+    }
 
     public void CullFace(int mode) => _cullFace?.Invoke(mode);
     public void FrontFace(int mode) => _frontFace?.Invoke(mode);

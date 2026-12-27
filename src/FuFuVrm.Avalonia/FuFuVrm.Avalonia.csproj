@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Description>Pure Avalonia 12 3D VRM character host view (VrmCharacterView) with OpenGL NPR cel/pop-art rendering, automatic 2D fallback, part-aware click-through hit-testing, and auto framing.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>

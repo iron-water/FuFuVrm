@@ -6,8 +6,40 @@ using FuFuVrm.Avalonia;
 using FuFuVrm.Stage;
 using SkiaSharp;
 
+if (args.Length != 0)
+{
+    if (args is ["--device-soak", _] or ["--device-soak" or "--replay-soak", _, _, _])
+    {
+        PlaybackSoak.Run(int.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture),
+            args[0] == "--device-soak", args.ElementAtOrDefault(2), args.ElementAtOrDefault(3));
+        return 0;
+    }
+    Console.Error.WriteLine("Expected no args, --device-soak seconds [model.vrm clip.vrma], or --replay-soak seconds model.vrm clip.vrma");
+    return 2;
+}
+
 var tests = new (string Name, Action Run)[]
 {
+    ("Manifest_StrictAndReportedFallback", DriveAcceptanceTests.ManifestIdentity),
+    ("Drive_NonFiniteIsolationAndRecovery", DriveAcceptanceTests.NonFiniteIsolation),
+    ("Drive_MaskedReflexAndLeaseRelease", DriveAcceptanceTests.LayerArbitration),
+    ("Drive_ReorderCancelReconnectTimeoutAndBackpressure", DriveAcceptanceTests.OrderAndTimeout),
+    ("Drive_BoundedJsonStdioReplay", DriveAcceptanceTests.StdioReplay),
+    ("Drive_UnknownWireJointAndSameSourceInterruption", DriveAcceptanceTests.WireAndTurnBoundaries),
+    ("Drive_PlaybackReadStopAndRecovery", DriveAcceptanceTests.PlaybackFaults),
+    ("Drive_DeviceProgressDuringPresentationGap", DriveAcceptanceTests.PlaybackAcrossPresentationGap),
+    ("Drive_JitterVersusOrderedControlAndFootLeases", DriveAcceptanceTests.JitterAndContacts),
+    ("Drive_WorldWeightsGaitTimeoutAndHeading", DriveAcceptanceTests.RootLeaseAndGait),
+    ("Format_NonIdentityRestRetarget", SemanticIntegrationTests.RestRelativeHips),
+    ("Format_VrmaOverridesConstraintsAndBindings", FormatAcceptanceTests.Run),
+    ("Format_AuthoredGazeMaterialAndSpring", SemanticIntegrationTests.AuthoredMappings),
+    ("Format_ExpressionOnlyGazeClipAndLive", SemanticIntegrationTests.ExpressionGaze),
+    ("Format_SparseExpressionBlendAndRelease", SemanticIntegrationTests.ExpressionFades),
+    ("Locomotion_StartStopTurnFootContact", LocomotionTests.Run),
+    ("Speech_AnnotatedPlaybackClockAndGaze", FuFuVrm.Tests.SpeechAcceptanceTests.Run),
+    ("View_FixedStepCameraAndCaptureGuards", ViewAcceptanceTests.Run),
+    ("Rendering_MToonTexturesAndAlpha", MaterialRenderingTests.Run),
+    ("Drive_TenMinuteDeterministicPlaybackReplay", PlaybackSoak.Replay),
     ("GlbContainer_RoundTripAndValidation", TestGlbContainer),
     ("VrmLoader_ParsesVrm0BinaryFixture", TestVrm0BinaryFixture),
     ("VrmLoader_ParsesVrm1AndVrmaBinaryFixture", TestVrm1AndVrmaFixture),
@@ -19,6 +51,10 @@ var tests = new (string Name, Action Run)[]
     ("ProceduralAvatar_AndFallback2DRender", TestProceduralAvatarAndFallback),
     ("Shaders_DualDialect_SkslAndSynthAudio", TestShadersPaletteAndAudio),
     ("CharacterMotionMixer_BaseCrossfadeAndOverlayOneShot", TestCharacterMotionMixer),
+    ("CharacterMotionMixer_InterruptedMidpointsAnd100Pairs", MotionTransitionTests.MidpointsAndGrid),
+    ("CharacterMotionMixer_100ConsecutiveInterruptions", MotionTransitionTests.RepeatedInterruptions),
+    ("CharacterMotionMixer_OverlayAndSparseChannels", MotionTransitionTests.OverlayAndSparseChannels),
+    ("CharacterMotionMixer_LivePlaybackRetargetAndReset", MotionTransitionTests.PlaybackAndReset),
     ("ExpressionController_BaseTransientMoodAndAliasResolution", TestExpressionController),
     ("LipSync_AudioRmsAndStreamingTextVisemes", TestLipSyncController),
     ("CharacterHitTester_PartHitAndTransparentMiss", TestCharacterHitTester),
@@ -26,7 +62,10 @@ var tests = new (string Name, Action Run)[]
     ("CharacterController_MovementVelocityAndPhysicsImpulse", TestCharacterControllerInertia),
     ("VrmLoader_ParsesSparseMorphAccessor", TestSparseMorphAccessor),
     ("VrmLoader_ExpandsBranchedVrm0SpringBones", TestBranchedVrm0SpringBones),
-    ("AnimationSampler_RetargetsRestPoseVrm0FlipAndWeights", TestVrmaRestPoseRetargetAndWeights)
+    ("AnimationSampler_RetargetsRestPoseVrm0FlipAndWeights", TestVrmaRestPoseRetargetAndWeights),
+    ("AvatarSimulationClock_FixedStepCatchUpAndTelemetry", AvatarSimulationClockTests.Run),
+    ("AvatarSimulationClock_ReplayAt30_60_144Hz", AvatarReplayTests.PresentationRates),
+    ("AvatarSimulationClock_Replay100msPauseWithAndWithoutDrop", AvatarReplayTests.PauseAndCatchUp)
 };
 
 var failed = 0;
@@ -589,6 +628,23 @@ static void TestExpressionController()
     for (var i = 0; i < 30; i++)
         expr.StepAndApply(pose, 1f / 60f);
     Assert(pose.GetExpressionWeight("happy") > 0.8f, "Expression alias did not resolve to 'happy'.");
+
+    // Speech and an independently damped expression may use the same alias. Stopping the
+    // lip layer must restore the ordinary target without leaking speech into its history.
+    var face = new ExpressionController { EnableAutoBlink = false };
+    face.SetAliases(new Dictionary<string, string> { ["aa"] = "happy" });
+    face.SetManualOverride("happy", .25f);
+    var lip = new LipSyncController();
+    lip.PlayTrack(SpeechVisemeTrack.FromPinyinAnnotations([new("hao3", 0, .2, .85f)]));
+    lip.SyncPlayback(new SpeechPlaybackHead(100, 1000, true));
+    lip.Step(1f / 60f);
+    face.StepAndApply(pose, 1f / 60f, lip);
+    Assert(Math.Abs(face.GetWeight("happy") - .85f) < 1e-5 && pose.GetExpressionWeight("happy") == face.GetWeight("happy"),
+        "Lip alias should combine without a second envelope.");
+    face.StepAndApply(pose, 1f / 60f);
+    var expected = .25f * (1f - MathF.Exp(-2f * face.BlendSharpness / 60f));
+    Assert(Math.Abs(face.GetWeight("happy") - expected) < 1e-5 && pose.GetExpressionWeight("happy") == face.GetWeight("happy"),
+        "Lip layer persisted in the independently damped mood.");
 }
 
 static void TestLipSyncController()

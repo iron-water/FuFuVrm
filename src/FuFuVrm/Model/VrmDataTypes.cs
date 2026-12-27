@@ -119,12 +119,62 @@ public sealed class VrmSkin
 
 public sealed record VrmMorphBinding(int MeshIndex, int MorphTargetIndex, float Weight);
 
+public enum VrmExpressionOverride
+{
+    None = 0,
+    Block = 1,
+    Blend = 2
+}
+
 public sealed class VrmExpression
 {
     public required string Name { get; init; }
     public bool IsBinary { get; init; }
+    public VrmExpressionOverride OverrideBlink { get; init; } = VrmExpressionOverride.None;
+    public VrmExpressionOverride OverrideLookAt { get; init; } = VrmExpressionOverride.None;
+    public VrmExpressionOverride OverrideMouth { get; init; } = VrmExpressionOverride.None;
     public IReadOnlyList<VrmMorphBinding> MorphBindings { get; init; } = [];
+    public IReadOnlyList<VrmMaterialBinding> MaterialBindings { get; init; } = [];
 }
+
+/// <summary>VRM expression preset category helpers used by VRM 1.0 override validation.</summary>
+public static class VrmExpressionKinds
+{
+    public static bool IsBlink(string? name) =>
+        name is not null &&
+        (name.Equals("blink", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("blinkLeft", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("blinkRight", StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsLookAt(string? name) =>
+        name is not null &&
+        (name.Equals("lookUp", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("lookDown", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("lookLeft", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("lookRight", StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsMouth(string? name) =>
+        name is not null &&
+        (name.Equals("aa", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("ih", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("ou", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("ee", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("oh", StringComparison.OrdinalIgnoreCase));
+}
+
+public enum VrmDiagnosticLevel
+{
+    Info = 0,
+    Warning = 1,
+    Error = 2
+}
+
+/// <summary>Structured loader/sampler diagnostic (code is stable; message is human readable).</summary>
+public sealed record VrmDiagnostic(
+    string Code,
+    string Message,
+    VrmDiagnosticLevel Level = VrmDiagnosticLevel.Warning,
+    int NodeIndex = -1);
 
 public sealed record VrmCollider(
     int NodeIndex,
@@ -133,8 +183,13 @@ public sealed record VrmCollider(
     Vector3 Tail,
     float Radius);
 
+public sealed record VrmSpringJoint(float Stiffness, float GravityPower, Vector3 GravityDirection, float DragForce, float HitRadius);
+
 public sealed class VrmSpringBoneChain
 {
+    /// <summary>VRM 1.0 overrides indexed like JointNodeIndices; VRM 0.x falls back to chain values.</summary>
+    public VrmSpringJoint[] Joints { get; init; } = [];
+    public int CenterNodeIndex { get; init; } = -1;
     public string Name { get; init; } = string.Empty;
     public required int[] JointNodeIndices { get; init; }
     public float Stiffness { get; init; } = 0.8f;
@@ -151,12 +206,35 @@ public sealed record VrmLookAtSpec(
     float VerticalUpMaxDegrees = 14f,
     float VerticalDownMaxDegrees = 14f,
     float HeadMaxYawDegrees = 28f,
-    float HeadMaxPitchDegrees = 18f);
+    float HeadMaxPitchDegrees = 18f)
+{
+    /// <summary>Explicit file range maps. Absent on procedural avatars retaining the host head-follow policy.</summary>
+    public Vector4? InputMaxDegrees { get; init; }
+    public bool ExpressionMode { get; init; }
+}
+
+/// <summary>
+/// Semantic interpretation of an animation channel. <see cref="Node"/> is plain glTF node TRS/weights,
+/// <see cref="Humanoid"/> retargets by humanoid bone, <see cref="Expression"/> samples translation.x
+/// as an expression weight, and <see cref="LookAt"/> samples a local rotation as a gaze direction.
+/// </summary>
+public enum VrmAnimationChannelKind
+{
+    Node = 0,
+    Humanoid = 1,
+    Expression = 2,
+    LookAt = 3
+}
 
 public sealed class VrmAnimationChannel
 {
     public int TargetNodeIndex { get; init; } = -1;
     public HumanoidBone? TargetHumanoidBone { get; init; }
+    public VrmAnimationChannelKind Kind { get; init; } = VrmAnimationChannelKind.Node;
+    /// <summary>Target expression key when <see cref="Kind"/> is <see cref="VrmAnimationChannelKind.Expression"/>.</summary>
+    public string ExpressionName { get; init; } = string.Empty;
+    /// <summary>Source node name in the clip document (diagnostics only).</summary>
+    public string SourceNodeName { get; init; } = string.Empty;
     public VrmAnimationPath Path { get; init; }
     public VrmAnimationInterpolation Interpolation { get; init; } = VrmAnimationInterpolation.Linear;
     public required float[] InputTimes { get; init; }
@@ -175,6 +253,15 @@ public sealed class VrmAnimationClip
     public required string Name { get; init; }
     public float Duration { get; init; }
     public required IReadOnlyList<VrmAnimationChannel> Channels { get; init; }
+    /// <summary>True when the source document declared <c>VRMC_vrm_animation</c>.</summary>
+    public bool IsVrma { get; init; }
+    /// <summary>Diagnostics collected while parsing this clip.</summary>
+    public IReadOnlyList<VrmDiagnostic> Diagnostics { get; init; } = [];
+    /// <summary>
+    /// Document the clip was parsed from. Plain glTF clips keep bare node-index binding for
+    /// compatibility; VRMA clips only allow bare node channels when the target is this same document.
+    /// </summary>
+    public VrmDocument? SourceDocument { get; internal set; }
 }
 
 public sealed class VrmDocument
@@ -192,6 +279,11 @@ public sealed class VrmDocument
     public required IReadOnlyList<VrmSpringBoneChain> SpringBoneChains { get; init; }
     public VrmLookAtSpec LookAt { get; init; } = new();
     public IReadOnlyList<VrmAnimationClip> Animations { get; init; } = [];
+    public IReadOnlyList<VrmNodeConstraint> NodeConstraints { get; init; } = [];
+    public IReadOnlyList<VrmDiagnostic> Diagnostics { get; init; } = [];
+    /// <summary>VRMA <c>lookAt.node</c> source index, or -1 when not declared.</summary>
+    public int VrmaLookAtNodeIndex { get; init; } = -1;
+    public Vector3 VrmaLookAtOffsetFromHeadBone { get; init; } = Vector3.Zero;
 
     /// <summary>
     /// VRM 0.x models face -Z while VRM 1.0 / glTF models face +Z.

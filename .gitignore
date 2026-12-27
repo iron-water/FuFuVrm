@@ -3,3 +3,8 @@ obj/
 artifacts/
 .vs/
 *.user
+
+# Private project notes and evidence stay local. The root README ships in NuGet.
+*.md
+!/README.md
+/docs/

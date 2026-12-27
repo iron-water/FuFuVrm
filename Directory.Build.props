@@ -1,5 +1,5 @@
 <Project>
-  <!-- Hermetic standalone props so vendor/FuFuVrm builds identically inside Fufucode or extracted into its own repository. -->
+  <!-- Keep builds independent of the consuming application or plugin. -->
   <PropertyGroup>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

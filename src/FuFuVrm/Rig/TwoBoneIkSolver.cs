@@ -23,6 +23,8 @@ public sealed class ArmReachState
 
     public void SetTarget(Vector3 worldPosition, float weight = 1f, Vector3? poleHintWorld = null)
     {
+        if (!VrmMath.IsFinite(worldPosition) || !float.IsFinite(weight) ||
+            (poleHintWorld is { } hint && !VrmMath.IsFinite(hint))) return;
         if (!IsActive && CurrentWeight < 0.01f)
             CurrentWorldPosition = worldPosition;
         TargetWorldPosition = worldPosition;
@@ -39,6 +41,7 @@ public sealed class ArmReachState
 
     public void Step(float deltaSeconds, float blendSharpness = 12f)
     {
+        if (!float.IsFinite(deltaSeconds) || deltaSeconds <= 0 || !float.IsFinite(blendSharpness)) return;
         var factor = VrmMath.ExpDampFactor(blendSharpness, deltaSeconds);
         CurrentWeight += (TargetWeight - CurrentWeight) * factor;
         if (CurrentWeight < 0.0005f && !IsActive)
@@ -86,6 +89,11 @@ public static class TwoBoneIkSolver
         ArmSide side,
         Vector3? poleHintWorld = null)
     {
+        if (!float.IsFinite(weight) || weight <= 0f || !VrmMath.IsFinite(targetWorld) ||
+            (poleHintWorld is { } hint && !VrmMath.IsFinite(hint)) ||
+            (uint)upperIdx >= pose.WorldMatrices.Length || (uint)lowerIdx >= pose.WorldMatrices.Length ||
+            (uint)endIdx >= pose.WorldMatrices.Length) return false;
+        weight = Math.Min(weight, 1f);
         pose.EvaluateSubtreeWorldMatrices(upperIdx);
 
         var a = pose.GetNodeWorldPosition(upperIdx);

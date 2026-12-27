@@ -5,18 +5,11 @@ using Avalonia.Themes.Fluent;
 
 namespace FuFuVrm.Preview;
 
-internal sealed class PreviewApp : Application
+internal sealed class PreviewApp(string? model, string? motion, bool driveWindow) : Application
 {
-    private readonly string? _initialVrmPath;
-
-    public PreviewApp(string? initialVrmPath)
-    {
-        _initialVrmPath = initialVrmPath;
-    }
-
     public override void Initialize()
     {
-        RequestedThemeVariant = ThemeVariant.Dark;
+        RequestedThemeVariant = driveWindow ? ThemeVariant.Dark : ThemeVariant.Light;
         Styles.Add(new FluentTheme());
     }
 
@@ -24,7 +17,7 @@ internal sealed class PreviewApp : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            desktop.MainWindow = new PreviewWindow(_initialVrmPath);
+            desktop.MainWindow = driveWindow ? new DriveWindow(model) : new PreviewWindow(model, motion);
         }
         base.OnFrameworkInitializationCompleted();
     }

@@ -63,50 +63,68 @@ public static class VrmLoader
         var expressions = new Dictionary<string, VrmExpression>(StringComparer.OrdinalIgnoreCase);
         var colliders = new List<VrmCollider>();
         var springChains = new List<VrmSpringBoneChain>();
+        var diagnostics = new List<VrmDiagnostic>();
         var lookAt = new VrmLookAtSpec();
         var spec = VrmSpecVersion.GltfOnly;
         var title = "Untitled";
         var version = string.Empty;
         var author = string.Empty;
         var license = string.Empty;
+        var vrmaHumanoid = new Dictionary<HumanoidBone, int>();
+        var vrmaExpressionNodes = new Dictionary<int, List<string>>();
+        var vrmaLookAtNode = -1;
+        var vrmaLookAtOffset = Vector3.Zero;
+        var hasVrma = false;
 
         if (root.TryGetProperty("extensions", out var extensions) && extensions.ValueKind == JsonValueKind.Object)
         {
-            if (extensions.TryGetProperty("VRMC_vrm", out var vrm1))
+            if (extensions.TryGetProperty("VRMC_vrm", out var vrm1) && vrm1.ValueKind == JsonValueKind.Object)
             {
                 spec = VrmSpecVersion.Vrm1;
                 ParseVrm1Metadata(vrm1, ref title, ref version, ref author, ref license);
-                ParseVrm1Humanoid(vrm1, humanoid);
-                ParseVrm1Expressions(vrm1, nodes, expressions);
+                ParseVrm1Humanoid(vrm1, humanoid, nodes.Count, diagnostics);
+                ParseVrm1Expressions(vrm1, nodes, meshes, materials.Count, expressions, diagnostics);
                 lookAt = ParseVrm1LookAt(vrm1);
                 if (extensions.TryGetProperty("VRMC_springBone", out var spring1))
                     ParseVrm1SpringBones(spring1, colliders, springChains);
             }
-            else if (extensions.TryGetProperty("VRM", out var vrm0))
+            else if (extensions.TryGetProperty("VRM", out var vrm0) && vrm0.ValueKind == JsonValueKind.Object)
             {
                 spec = VrmSpecVersion.Vrm0;
                 ParseVrm0Metadata(vrm0, ref title, ref version, ref author, ref license);
-                ParseVrm0Humanoid(vrm0, humanoid);
-                ParseVrm0Expressions(vrm0, expressions);
+                ParseVrm0Humanoid(vrm0, humanoid, nodes.Count, diagnostics);
+                ParseVrm0Expressions(vrm0, meshes, expressions, diagnostics);
                 lookAt = ParseVrm0LookAt(vrm0);
                 ParseVrm0SpringBones(vrm0, nodes, colliders, springChains);
                 ApplyVrm0MaterialOverrides(vrm0, materials);
             }
 
-            if (extensions.TryGetProperty("VRMC_vrm_animation", out var vrma))
+            if (extensions.TryGetProperty("VRMC_vrm_animation", out var vrma) && vrma.ValueKind == JsonValueKind.Object)
             {
-                ParseVrm1Humanoid(vrma, humanoid);
+                hasVrma = true;
+                ParseVrm1HumanoidCore(vrma, vrmaHumanoid, nodes.Count, diagnostics, "vrma");
+                if (vrmaHumanoid.Count > 0 && humanoid.Count == 0)
+                {
+                    foreach (var (bone, node) in vrmaHumanoid)
+                        humanoid[bone] = node;
+                }
+                ParseVrmaExpressions(vrma, nodes.Count, vrmaExpressionNodes, diagnostics);
+                ParseVrmaLookAt(vrma, nodes.Count, out vrmaLookAtNode, out vrmaLookAtOffset, diagnostics);
             }
         }
 
-        // Build reverse node -> humanoid map for animation retargeting.
+        // VRMA channels are tagged from the VRMA humanoid map; embedded VRM/glTF animations use
+        // the model's own humanoid map when present.
+        var humanoidForAnimation = hasVrma ? vrmaHumanoid : humanoid;
         var nodeToHumanoid = new Dictionary<int, HumanoidBone>();
-        foreach (var (bone, nodeIdx) in humanoid)
+        foreach (var (bone, nodeIdx) in humanoidForAnimation)
             nodeToHumanoid[nodeIdx] = bone;
 
-        var animations = ParseAnimations(root, reader, nodes, humanoid, nodeToHumanoid, spec);
+        var nodeConstraints = ParseNodeConstraints(root, nodes.Count, diagnostics);
+        var animations = ParseAnimations(root, reader, nodes, humanoidForAnimation, spec, nodeToHumanoid,
+            vrmaExpressionNodes, vrmaLookAtNode, hasVrma, diagnostics);
 
-        return new VrmDocument
+        var document = new VrmDocument
         {
             Metadata = new VrmMetadata(title, version, author, license, spec),
             Nodes = nodes,
@@ -120,8 +138,15 @@ public static class VrmLoader
             Colliders = colliders,
             SpringBoneChains = springChains,
             LookAt = lookAt,
-            Animations = animations
+            Animations = animations,
+            NodeConstraints = nodeConstraints,
+            Diagnostics = diagnostics,
+            VrmaLookAtNodeIndex = vrmaLookAtNode,
+            VrmaLookAtOffsetFromHeadBone = vrmaLookAtOffset
         };
+        foreach (var clip in document.Animations)
+            clip.SourceDocument = document;
+        return document;
     }
 
     private static List<byte[]> ParseBuffers(JsonElement root, byte[] binChunk)
@@ -330,7 +355,9 @@ public static class VrmLoader
 
                 if (exts.TryGetProperty("VRMC_materials_mtoon", out var mtoon) && mtoon.ValueKind == JsonValueKind.Object)
                 {
-                    shadeColor = GetVec3(mtoon, "shadeColorFactor", shadeColor);
+                    // KHR_materials_unlit is the fallback for implementations without MToon.
+                    isUnlit = false;
+                    shadeColor = GetVec3(mtoon, "shadeColorFactor", Vector3.One);
                     if (mtoon.TryGetProperty("shadeMultiplyTexture", out var smt) && smt.ValueKind == JsonValueKind.Object)
                         shadeTex = GetInt(smt, "index", -1);
                     var parametricRim = GetVec3(mtoon, "parametricRimColorFactor", Vector3.Zero);
@@ -382,6 +409,13 @@ public static class VrmLoader
             var outlineColor = existing.OutlineColor;
             var outlineWidth = existing.OutlineWidth;
             var rimPower = existing.RimPower;
+            var shadeTex = existing.ShadeTextureIndex;
+            var baseTex = existing.BaseColorTextureIndex;
+            if (mp.TryGetProperty("textureProperties", out var tex) && tex.ValueKind == JsonValueKind.Object)
+            {
+                shadeTex = GetInt(tex, "_ShadeTexture", shadeTex);
+                baseTex = GetInt(tex, "_MainTex", baseTex);
+            }
 
             if (mp.TryGetProperty("vectorProperties", out var vecs) && vecs.ValueKind == JsonValueKind.Object)
             {
@@ -417,12 +451,12 @@ public static class VrmLoader
                 RimPower = rimPower,
                 OutlineWidth = outlineWidth,
                 OutlineColor = outlineColor,
-                BaseColorTextureIndex = existing.BaseColorTextureIndex,
-                ShadeTextureIndex = existing.ShadeTextureIndex,
+                BaseColorTextureIndex = baseTex,
+                ShadeTextureIndex = shadeTex,
                 AlphaMode = existing.AlphaMode,
                 AlphaCutoff = existing.AlphaCutoff,
                 DoubleSided = existing.DoubleSided,
-                IsUnlit = existing.IsUnlit
+                IsUnlit = existing.IsUnlit && GetString(mp, "shader", "") != "VRM/MToon"
             };
             idx++;
         }
@@ -688,7 +722,7 @@ public static class VrmLoader
         license = GetString(meta, "licenseUrl", GetString(meta, "commercialUsage", license));
     }
 
-    private static void ParseVrm0Humanoid(JsonElement vrm0, Dictionary<HumanoidBone, int> map)
+    private static void ParseVrm0Humanoid(JsonElement vrm0, Dictionary<HumanoidBone, int> map, int nodeCount, List<VrmDiagnostic> diagnostics)
     {
         if (!vrm0.TryGetProperty("humanoid", out var h) || !h.TryGetProperty("humanBones", out var bones) || bones.ValueKind != JsonValueKind.Array)
             return;
@@ -696,24 +730,89 @@ public static class VrmLoader
         {
             var boneName = GetString(entry, "bone", string.Empty);
             var node = GetInt(entry, "node", -1);
-            if (node >= 0 && HumanoidBoneNames.TryParse(boneName, out var bone))
-                map[bone] = node;
+            if (!TryParseVrm0HumanoidBone(boneName, out var bone))
+            {
+                diagnostics.Add(new VrmDiagnostic("vrm0_unknown_humanoid_bone",
+                    $"VRM 0.x humanoid bone '{boneName}' is not recognized; entry skipped.", VrmDiagnosticLevel.Warning, node));
+                continue;
+            }
+
+            if (node < 0 || node >= nodeCount)
+            {
+                diagnostics.Add(new VrmDiagnostic("vrm0_humanoid_node_out_of_range",
+                    $"VRM 0.x humanoid bone '{boneName}' references node {node}, outside the {nodeCount} node(s) of the document; entry skipped.",
+                    VrmDiagnosticLevel.Warning, node));
+                continue;
+            }
+
+            if (map.TryGetValue(bone, out var previous) && previous != node)
+            {
+                diagnostics.Add(new VrmDiagnostic("vrm0_duplicate_humanoid_bone",
+                    $"VRM 0.x humanoid bone '{bone}' was mapped to both node {previous} and node {node}; the last entry wins.",
+                    VrmDiagnosticLevel.Warning, node));
+            }
+            map[bone] = node;
         }
     }
 
-    private static void ParseVrm1Humanoid(JsonElement vrm1, Dictionary<HumanoidBone, int> map)
+    private static bool TryParseVrm0HumanoidBone(string name, out HumanoidBone bone)
+    {
+        // VRM 0.x thumb chain: Proximal -> Metacarpal, Intermediate -> Proximal, Distal -> Distal.
+        switch (name.Trim().ToLowerInvariant())
+        {
+            case "leftthumbproximal": bone = HumanoidBone.LeftThumbMetacarpal; return true;
+            case "leftthumbintermediate": bone = HumanoidBone.LeftThumbProximal; return true;
+            case "rightthumbproximal": bone = HumanoidBone.RightThumbMetacarpal; return true;
+            case "rightthumbintermediate": bone = HumanoidBone.RightThumbProximal; return true;
+        }
+        return HumanoidBoneNames.TryParse(name, out bone);
+    }
+
+    private static void ParseVrm1Humanoid(JsonElement vrm1, Dictionary<HumanoidBone, int> map, int nodeCount, List<VrmDiagnostic> diagnostics) =>
+        ParseVrm1HumanoidCore(vrm1, map, nodeCount, diagnostics, "vrm1");
+
+    private static void ParseVrm1HumanoidCore(
+        JsonElement vrm1,
+        Dictionary<HumanoidBone, int> map,
+        int nodeCount,
+        List<VrmDiagnostic> diagnostics,
+        string sourceLabel)
     {
         if (!vrm1.TryGetProperty("humanoid", out var h) || !h.TryGetProperty("humanBones", out var bones) || bones.ValueKind != JsonValueKind.Object)
             return;
         foreach (var prop in bones.EnumerateObject())
         {
             var node = GetInt(prop.Value, "node", -1);
-            if (node >= 0 && HumanoidBoneNames.TryParse(prop.Name, out var bone))
-                map[bone] = node;
+            if (!HumanoidBoneNames.TryParse(prop.Name, out var bone))
+            {
+                diagnostics.Add(new VrmDiagnostic($"{sourceLabel}_unknown_humanoid_bone",
+                    $"Humanoid bone '{prop.Name}' is not recognized; entry skipped.", VrmDiagnosticLevel.Warning, node));
+                continue;
+            }
+
+            if (node < 0 || node >= nodeCount)
+            {
+                diagnostics.Add(new VrmDiagnostic($"{sourceLabel}_humanoid_node_out_of_range",
+                    $"Humanoid bone '{prop.Name}' references node {node}, outside the {nodeCount} node(s) of the document; entry skipped.",
+                    VrmDiagnosticLevel.Warning, node));
+                continue;
+            }
+
+            if (map.TryGetValue(bone, out var previous) && previous != node)
+            {
+                diagnostics.Add(new VrmDiagnostic($"{sourceLabel}_duplicate_humanoid_bone",
+                    $"Humanoid bone '{bone}' was mapped to both node {previous} and node {node}; the last entry wins.",
+                    VrmDiagnosticLevel.Warning, node));
+            }
+            map[bone] = node;
         }
     }
 
-    private static void ParseVrm0Expressions(JsonElement vrm0, Dictionary<string, VrmExpression> map)
+    private static void ParseVrm0Expressions(
+        JsonElement vrm0,
+        List<VrmMesh> meshes,
+        Dictionary<string, VrmExpression> map,
+        List<VrmDiagnostic> diagnostics)
     {
         if (!vrm0.TryGetProperty("blendShapeMaster", out var bsm) ||
             !bsm.TryGetProperty("blendShapeGroups", out var groups) ||
@@ -723,21 +822,54 @@ public static class VrmLoader
         foreach (var group in groups.EnumerateArray())
         {
             var preset = GetString(group, "presetName", string.Empty);
-            var rawName = !string.IsNullOrWhiteSpace(preset) && !preset.Equals("unknown", StringComparison.OrdinalIgnoreCase)
-                ? NormalizeVrm0PresetName(preset)
-                : GetString(group, "name", string.Empty);
+            var groupName = GetString(group, "name", string.Empty);
+            var rawName = string.Empty;
+            if (!string.IsNullOrWhiteSpace(preset) && !preset.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+            {
+                var normalized = NormalizeVrm0PresetName(preset);
+                if (string.IsNullOrEmpty(normalized))
+                {
+                    diagnostics.Add(new VrmDiagnostic("vrm0_unknown_expression_preset",
+                        $"VRM 0.x expression preset '{preset}' is not a standard preset; group name '{groupName}' is used as a custom key.",
+                        VrmDiagnosticLevel.Info));
+                }
+                rawName = string.IsNullOrEmpty(normalized) ? groupName : normalized;
+            }
+            else
+            {
+                rawName = groupName;
+            }
+
             if (string.IsNullOrWhiteSpace(rawName)) continue;
+            if (map.ContainsKey(rawName))
+            {
+                diagnostics.Add(new VrmDiagnostic("vrm0_duplicate_expression",
+                    $"VRM 0.x expression key '{rawName}' is declared more than once; the last group wins.",
+                    VrmDiagnosticLevel.Warning));
+            }
 
             var bindings = new List<VrmMorphBinding>();
             if (group.TryGetProperty("binds", out var binds) && binds.ValueKind == JsonValueKind.Array)
             {
+                var bindIndex = 0;
                 foreach (var bind in binds.EnumerateArray())
                 {
                     var meshIdx = GetInt(bind, "mesh", -1);
                     var morphIdx = GetInt(bind, "index", -1);
                     var weight = GetFloat(bind, "weight", 100f) / 100f;
                     if (meshIdx >= 0 && morphIdx >= 0)
-                        bindings.Add(new VrmMorphBinding(meshIdx, morphIdx, Math.Clamp(weight, 0f, 1f)));
+                    {
+                        if (!IsValidMorphTarget(meshes, meshIdx, morphIdx))
+                        {
+                            diagnostics.Add(new VrmDiagnostic("vrm0_morph_binding_out_of_range",
+                                $"VRM 0.x expression '{rawName}' bind #{bindIndex} references mesh {meshIdx} morph target {morphIdx}, which does not exist; bind skipped."));
+                        }
+                        else
+                        {
+                            bindings.Add(new VrmMorphBinding(meshIdx, morphIdx, Math.Clamp(weight, 0f, 1f)));
+                        }
+                    }
+                    bindIndex++;
                 }
             }
 
@@ -750,20 +882,38 @@ public static class VrmLoader
         }
     }
 
-    private static void ParseVrm1Expressions(JsonElement vrm1, List<VrmNode> nodes, Dictionary<string, VrmExpression> map)
+    private static bool IsValidMorphTarget(List<VrmMesh> meshes, int meshIndex, int morphIndex)
+    {
+        if (meshIndex < 0 || meshIndex >= meshes.Count || morphIndex < 0) return false;
+        var maxTargets = 0;
+        foreach (var primitive in meshes[meshIndex].Primitives)
+            maxTargets = Math.Max(maxTargets, primitive.MorphTargets.Count);
+        return morphIndex < maxTargets;
+    }
+
+    private static void ParseVrm1Expressions(
+        JsonElement vrm1,
+        List<VrmNode> nodes,
+        List<VrmMesh> meshes,
+        int materialCount,
+        Dictionary<string, VrmExpression> map,
+        List<VrmDiagnostic> diagnostics)
     {
         if (!vrm1.TryGetProperty("expressions", out var exprs) || exprs.ValueKind != JsonValueKind.Object)
             return;
 
-        ParseExpressionBucket(exprs, "preset", nodes, map);
-        ParseExpressionBucket(exprs, "custom", nodes, map);
+        ParseExpressionBucket(exprs, "preset", nodes, meshes, materialCount, map, diagnostics);
+        ParseExpressionBucket(exprs, "custom", nodes, meshes, materialCount, map, diagnostics);
     }
 
     private static void ParseExpressionBucket(
         JsonElement expressionsRoot,
         string bucketName,
         List<VrmNode> nodes,
-        Dictionary<string, VrmExpression> map)
+        List<VrmMesh> meshes,
+        int materialCount,
+        Dictionary<string, VrmExpression> map,
+        List<VrmDiagnostic> diagnostics)
     {
         if (!expressionsRoot.TryGetProperty(bucketName, out var bucket) || bucket.ValueKind != JsonValueKind.Object)
             return;
@@ -771,15 +921,42 @@ public static class VrmLoader
         foreach (var prop in bucket.EnumerateObject())
         {
             var bindings = new List<VrmMorphBinding>();
-            if (prop.Value.TryGetProperty("morphTargetBinds", out var binds) && binds.ValueKind == JsonValueKind.Array)
+            if (prop.Value.ValueKind == JsonValueKind.Object &&
+                prop.Value.TryGetProperty("morphTargetBinds", out var binds) && binds.ValueKind == JsonValueKind.Array)
             {
+                var bindIndex = 0;
                 foreach (var bind in binds.EnumerateArray())
                 {
                     var nodeIdx = GetInt(bind, "node", -1);
                     var morphIdx = GetInt(bind, "index", -1);
                     var weight = GetFloat(bind, "weight", 1f);
-                    if (nodeIdx >= 0 && nodeIdx < nodes.Count && nodes[nodeIdx].MeshIndex >= 0 && morphIdx >= 0)
-                        bindings.Add(new VrmMorphBinding(nodes[nodeIdx].MeshIndex, morphIdx, Math.Clamp(weight, 0f, 1f)));
+                    if (nodeIdx >= 0 && nodeIdx < nodes.Count && morphIdx >= 0)
+                    {
+                        var meshIdx = nodes[nodeIdx].MeshIndex;
+                        if (meshIdx < 0 || meshIdx >= meshes.Count)
+                        {
+                            diagnostics.Add(new VrmDiagnostic("expression_bind_node_has_no_mesh",
+                                $"Expression '{prop.Name}' bind #{bindIndex} targets node {nodeIdx} which has no mesh; bind skipped.",
+                                VrmDiagnosticLevel.Warning, nodeIdx));
+                        }
+                        else if (!IsValidMorphTarget(meshes, meshIdx, morphIdx))
+                        {
+                            diagnostics.Add(new VrmDiagnostic("expression_morph_binding_out_of_range",
+                                $"Expression '{prop.Name}' bind #{bindIndex} targets mesh {meshIdx} morph target {morphIdx}, which does not exist; bind skipped.",
+                                VrmDiagnosticLevel.Warning, nodeIdx));
+                        }
+                        else
+                        {
+                            bindings.Add(new VrmMorphBinding(meshIdx, morphIdx, Math.Clamp(weight, 0f, 1f)));
+                        }
+                    }
+                    else
+                    {
+                        diagnostics.Add(new VrmDiagnostic("expression_bind_node_out_of_range",
+                            $"Expression '{prop.Name}' bind #{bindIndex} references invalid node {nodeIdx} or morph index {morphIdx}; bind skipped.",
+                            VrmDiagnosticLevel.Warning, nodeIdx));
+                    }
+                    bindIndex++;
                 }
             }
 
@@ -787,24 +964,63 @@ public static class VrmLoader
             {
                 Name = prop.Name,
                 IsBinary = GetBool(prop.Value, "isBinary", false),
+                OverrideBlink = ParseExpressionOverride(prop.Value, "overrideBlink", prop.Name, diagnostics),
+                OverrideLookAt = ParseExpressionOverride(prop.Value, "overrideLookAt", prop.Name, diagnostics),
+                OverrideMouth = ParseExpressionOverride(prop.Value, "overrideMouth", prop.Name, diagnostics),
+                MaterialBindings = VrmMaterialBinding.Read(prop.Value, materialCount, diagnostics),
                 MorphBindings = bindings
             };
         }
     }
 
+    private static VrmExpressionOverride ParseExpressionOverride(
+        JsonElement expression,
+        string propertyName,
+        string expressionName,
+        List<VrmDiagnostic> diagnostics)
+    {
+        var raw = GetString(expression, propertyName, "none");
+        return raw.Trim().ToLowerInvariant() switch
+        {
+            "block" => VrmExpressionOverride.Block,
+            "blend" => VrmExpressionOverride.Blend,
+            "none" or "" => VrmExpressionOverride.None,
+            _ => LogUnknownOverride(raw, propertyName, expressionName, diagnostics)
+        };
+    }
+
+    private static VrmExpressionOverride LogUnknownOverride(
+        string raw,
+        string propertyName,
+        string expressionName,
+        List<VrmDiagnostic> diagnostics)
+    {
+        diagnostics.Add(new VrmDiagnostic("expression_unknown_override",
+            $"Expression '{expressionName}' has unknown {propertyName} value '{raw}'; treated as none."));
+        return VrmExpressionOverride.None;
+    }
+
     private static string NormalizeVrm0PresetName(string preset) => preset.Trim().ToLowerInvariant() switch
     {
+        "neutral" => "neutral",
         "joy" => "happy",
+        "angry" => "angry",
         "sorrow" => "sad",
         "fun" => "relaxed",
+        "surprised" => "surprised",
+        "blink" => "blink",
         "blink_l" => "blinkLeft",
         "blink_r" => "blinkRight",
+        "lookup" => "lookUp",
+        "lookdown" => "lookDown",
+        "lookleft" => "lookLeft",
+        "lookright" => "lookRight",
         "a" => "aa",
         "i" => "ih",
         "u" => "ou",
         "e" => "ee",
         "o" => "oh",
-        _ => preset.Trim()
+        _ => string.Empty
     };
 
     private static VrmLookAtSpec ParseVrm0LookAt(JsonElement vrm0)
@@ -824,11 +1040,20 @@ public static class VrmLoader
         if (!vrm1.TryGetProperty("lookAt", out var la) || la.ValueKind != JsonValueKind.Object)
             return new VrmLookAtSpec();
 
-        var inner = ReadVrm1RangeMap(la, "rangeMapHorizontalInner", 18f);
-        var outer = ReadVrm1RangeMap(la, "rangeMapHorizontalOuter", 22f);
-        var up = ReadVrm1RangeMap(la, "rangeMapVerticalUp", 14f);
-        var down = ReadVrm1RangeMap(la, "rangeMapVerticalDown", 14f);
-        return new VrmLookAtSpec(inner, outer, up, down);
+        var expressions = GetString(la, "type", "bone") == "expression";
+        var fallback = expressions ? 1f : 10f;
+        float Input(string key) => la.TryGetProperty(key, out var map) && map.ValueKind == JsonValueKind.Object
+            ? Math.Clamp(GetFloat(map, "inputMaxValue", 90f), 0.0001f, 180f) : 90f;
+        return new VrmLookAtSpec(
+            ReadVrm1RangeMap(la, "rangeMapHorizontalInner", fallback),
+            ReadVrm1RangeMap(la, "rangeMapHorizontalOuter", fallback),
+            ReadVrm1RangeMap(la, "rangeMapVerticalUp", fallback),
+            ReadVrm1RangeMap(la, "rangeMapVerticalDown", fallback))
+        {
+            ExpressionMode = expressions,
+            InputMaxDegrees = new(Input("rangeMapHorizontalInner"), Input("rangeMapHorizontalOuter"),
+                Input("rangeMapVerticalUp"), Input("rangeMapVerticalDown"))
+        };
     }
 
     private static float ReadDegreeOuterRange(JsonElement parent, string name, float fallback)
@@ -841,7 +1066,7 @@ public static class VrmLoader
     private static float ReadVrm1RangeMap(JsonElement parent, string name, float fallback)
     {
         if (parent.TryGetProperty(name, out var obj) && obj.ValueKind == JsonValueKind.Object)
-            return Math.Clamp(GetFloat(obj, "outputScale", fallback), 2f, 45f);
+            return Math.Clamp(GetFloat(obj, "outputScale", fallback), 0f, 180f);
         return fallback;
     }
 
@@ -884,7 +1109,7 @@ public static class VrmLoader
         foreach (var bg in bgArr.EnumerateArray())
         {
             var comment = GetString(bg, "comment", $"spring_{bIdx}");
-            var stiffness = GetFloat(bg, "stiffness", 1.0f);
+            var stiffness = GetFloat(bg, "stiffiness", GetFloat(bg, "stiffness", 1.0f));
             var gravityPower = GetFloat(bg, "gravityPower", 0.35f);
             var gravityDir = VrmMath.SafeNormalize(ReadXyzObject(bg, "gravityDir", new Vector3(0f, -1f, 0f)), -Vector3.UnitY);
             var dragForce = Math.Clamp(GetFloat(bg, "dragForce", 0.4f), 0.01f, 0.99f);
@@ -906,6 +1131,7 @@ public static class VrmLoader
                     {
                         Name = comment,
                         JointNodeIndices = expanded,
+                        CenterNodeIndex = GetInt(bg, "center", -1),
                         Stiffness = stiffness,
                         GravityPower = gravityPower,
                         GravityDirection = gravityDir,
@@ -1032,29 +1258,21 @@ public static class VrmLoader
         {
             var name = GetString(sp, "name", $"spring1_{sIdx}");
             var joints = new List<int>();
-            var stiffness = 0.8f;
-            var gravityPower = 0.35f;
-            var gravityDir = -Vector3.UnitY;
-            var dragForce = 0.4f;
-            var hitRadius = 0.02f;
+            var settings = new List<VrmSpringJoint>();
 
             if (sp.TryGetProperty("joints", out var jArr) && jArr.ValueKind == JsonValueKind.Array)
             {
-                var first = true;
                 foreach (var j in jArr.EnumerateArray())
                 {
                     var nodeIdx = GetInt(j, "node", -1);
                     if (nodeIdx < 0) continue;
                     joints.Add(nodeIdx);
-                    if (first)
-                    {
-                        stiffness = GetFloat(j, "stiffness", stiffness);
-                        gravityPower = GetFloat(j, "gravityPower", gravityPower);
-                        gravityDir = VrmMath.SafeNormalize(GetVec3(j, "gravityDir", gravityDir), -Vector3.UnitY);
-                        dragForce = Math.Clamp(GetFloat(j, "dragForce", dragForce), 0.01f, 0.99f);
-                        hitRadius = Math.Max(0.002f, GetFloat(j, "hitRadius", hitRadius));
-                        first = false;
-                    }
+                    settings.Add(new VrmSpringJoint(
+                        Math.Max(0f, GetFloat(j, "stiffness", 1f)),
+                        Math.Max(0f, GetFloat(j, "gravityPower", 0f)),
+                        VrmMath.SafeNormalize(GetVec3(j, "gravityDir", -Vector3.UnitY), -Vector3.UnitY),
+                        Math.Clamp(GetFloat(j, "dragForce", 0.5f), 0f, 1f),
+                        Math.Max(0f, GetFloat(j, "hitRadius", 0f))));
                 }
             }
 
@@ -1071,11 +1289,13 @@ public static class VrmLoader
                 {
                     Name = name,
                     JointNodeIndices = joints.ToArray(),
-                    Stiffness = stiffness,
-                    GravityPower = gravityPower,
-                    GravityDirection = gravityDir,
-                    DragForce = dragForce,
-                    HitRadius = hitRadius,
+                    CenterNodeIndex = GetInt(sp, "center", -1),
+                    Joints = settings.ToArray(),
+                    Stiffness = settings[0].Stiffness,
+                    GravityPower = settings[0].GravityPower,
+                    GravityDirection = settings[0].GravityDirection,
+                    DragForce = settings[0].DragForce,
+                    HitRadius = settings[0].HitRadius,
                     ColliderIndices = resolvedColliders.ToArray()
                 });
             }
@@ -1119,13 +1339,218 @@ public static class VrmLoader
         return (worldRots, parentRots, hipsHeight);
     }
 
+    private static readonly string[] VrmaPresetKeys =
+    {
+        "happy", "angry", "sad", "relaxed", "surprised",
+        "aa", "ih", "ou", "ee", "oh",
+        "blink", "blinkLeft", "blinkRight", "neutral"
+    };
+
+    private static void ParseVrmaExpressions(
+        JsonElement vrma,
+        int nodeCount,
+        Dictionary<int, List<string>> expressionNodes,
+        List<VrmDiagnostic> diagnostics)
+    {
+        if (!vrma.TryGetProperty("expressions", out var expressions) || expressions.ValueKind != JsonValueKind.Object)
+            return;
+
+        if (expressions.TryGetProperty("preset", out var preset) && preset.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in preset.EnumerateObject())
+            {
+                if (Array.IndexOf(VrmaPresetKeys, prop.Name) < 0)
+                {
+                    diagnostics.Add(new VrmDiagnostic("vrma_unknown_expression_preset",
+                        $"VRMA expression preset '{prop.Name}' is not one of the 14 standard presets; ignored."));
+                    continue;
+                }
+
+                var node = GetInt(prop.Value, "node", -1);
+                if (node < 0 || node >= nodeCount)
+                {
+                    diagnostics.Add(new VrmDiagnostic("vrma_expression_node_out_of_range",
+                        $"VRMA expression preset '{prop.Name}' references node {node}, outside the {nodeCount} node(s) of the animation document; binding skipped.",
+                        VrmDiagnosticLevel.Warning, node));
+                    continue;
+                }
+                AddExpressionNode(expressionNodes, node, prop.Name);
+            }
+        }
+
+        if (expressions.TryGetProperty("custom", out var custom) && custom.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in custom.EnumerateObject())
+            {
+                if (string.IsNullOrWhiteSpace(prop.Name)) continue;
+                var node = GetInt(prop.Value, "node", -1);
+                if (node < 0 || node >= nodeCount)
+                {
+                    diagnostics.Add(new VrmDiagnostic("vrma_expression_node_out_of_range",
+                        $"VRMA custom expression '{prop.Name}' references node {node}, outside the {nodeCount} node(s) of the animation document; binding skipped.",
+                        VrmDiagnosticLevel.Warning, node));
+                    continue;
+                }
+                AddExpressionNode(expressionNodes, node, prop.Name);
+            }
+        }
+    }
+
+    private static void AddExpressionNode(Dictionary<int, List<string>> map, int node, string name)
+    {
+        if (!map.TryGetValue(node, out var list))
+        {
+            list = new List<string>();
+            map[node] = list;
+        }
+        if (!list.Contains(name, StringComparer.OrdinalIgnoreCase))
+            list.Add(name);
+    }
+
+    private static void ParseVrmaLookAt(
+        JsonElement vrma,
+        int nodeCount,
+        out int node,
+        out Vector3 offset,
+        List<VrmDiagnostic> diagnostics)
+    {
+        node = -1;
+        offset = Vector3.Zero;
+        if (!vrma.TryGetProperty("lookAt", out var lookAt) || lookAt.ValueKind != JsonValueKind.Object)
+            return;
+
+        var candidate = GetInt(lookAt, "node", -1);
+        offset = GetVec3(lookAt, "offsetFromHeadBone", Vector3.Zero);
+        if (candidate < 0 || candidate >= nodeCount)
+        {
+            diagnostics.Add(new VrmDiagnostic("vrma_lookat_node_out_of_range",
+                $"VRMA lookAt node {candidate} is outside the {nodeCount} node(s) of the animation document; lookAt binding skipped.",
+                VrmDiagnosticLevel.Warning, candidate));
+            return;
+        }
+        node = candidate;
+    }
+
+    private static List<VrmNodeConstraint> ParseNodeConstraints(
+        JsonElement root,
+        int nodeCount,
+        List<VrmDiagnostic> diagnostics)
+    {
+        var result = new List<VrmNodeConstraint>();
+        if (!root.TryGetProperty("extensions", out var extensions) || extensions.ValueKind != JsonValueKind.Object)
+            return result;
+        if (!extensions.TryGetProperty("VRMC_node_constraint", out var ext) || ext.ValueKind != JsonValueKind.Object)
+            return result;
+        if (!ext.TryGetProperty("constraints", out var constraints) || constraints.ValueKind != JsonValueKind.Array)
+            return result;
+
+        var index = 0;
+        foreach (var entry in constraints.EnumerateArray())
+        {
+            index++;
+            if (!entry.TryGetProperty("constraint", out var constraint) || constraint.ValueKind != JsonValueKind.Object)
+            {
+                diagnostics.Add(new VrmDiagnostic("node_constraint_invalid_entry",
+                    $"VRMC_node_constraint entry #{index} has no constraint object; skipped."));
+                continue;
+            }
+
+            var hasRotation = constraint.TryGetProperty("rotation", out var rotation) && rotation.ValueKind == JsonValueKind.Object;
+            var hasRoll = constraint.TryGetProperty("roll", out var roll) && roll.ValueKind == JsonValueKind.Object;
+            var hasAim = constraint.TryGetProperty("aim", out var aim) && aim.ValueKind == JsonValueKind.Object;
+            var kindCount = (hasRotation ? 1 : 0) + (hasRoll ? 1 : 0) + (hasAim ? 1 : 0);
+            if (kindCount != 1)
+            {
+                diagnostics.Add(new VrmDiagnostic("node_constraint_invalid_kind",
+                    $"VRMC_node_constraint entry #{index} must declare exactly one of rotation/roll/aim; skipped."));
+                continue;
+            }
+
+            VrmNodeConstraintKind kind;
+            JsonElement body;
+            if (hasRotation) { kind = VrmNodeConstraintKind.Rotation; body = rotation; }
+            else if (hasRoll) { kind = VrmNodeConstraintKind.Roll; body = roll; }
+            else { kind = VrmNodeConstraintKind.Aim; body = aim; }
+
+            var source = GetInt(body, "source", -1);
+            var destination = GetInt(body, "destination", -1);
+            if (source < 0 || source >= nodeCount || destination < 0 || destination >= nodeCount)
+            {
+                diagnostics.Add(new VrmDiagnostic("node_constraint_node_out_of_range",
+                    $"VRMC_node_constraint entry #{index} ({kind}) references source {source} / destination {destination}, outside the {nodeCount} node(s) of the document; skipped.",
+                    VrmDiagnosticLevel.Warning, destination));
+                continue;
+            }
+
+            var weight = GetFloat(body, "weight", 1f);
+            if (!float.IsFinite(weight))
+            {
+                diagnostics.Add(new VrmDiagnostic("node_constraint_invalid_weight",
+                    $"VRMC_node_constraint entry #{index} ({kind}) has a non-finite weight; defaulted to 1.",
+                    VrmDiagnosticLevel.Warning, destination));
+                weight = 1f;
+            }
+            weight = Math.Clamp(weight, 0f, 1f);
+
+            var rollAxis = VrmRollAxis.X;
+            var aimAxis = VrmAimAxis.PositiveZ;
+            if (kind == VrmNodeConstraintKind.Roll)
+            {
+                var rawAxis = GetString(body, "rollAxis", "X").Trim().ToUpperInvariant();
+                switch (rawAxis)
+                {
+                    case "X": rollAxis = VrmRollAxis.X; break;
+                    case "Y": rollAxis = VrmRollAxis.Y; break;
+                    case "Z": rollAxis = VrmRollAxis.Z; break;
+                    default:
+                        diagnostics.Add(new VrmDiagnostic("node_constraint_unknown_roll_axis",
+                            $"VRMC_node_constraint entry #{index} has unknown rollAxis '{rawAxis}'; defaulted to X."));
+                        break;
+                }
+            }
+            else if (kind == VrmNodeConstraintKind.Aim)
+            {
+                var rawAxis = GetString(body, "aimAxis", "PositiveZ").Trim().ToLowerInvariant();
+                switch (rawAxis)
+                {
+                    case "positivex": aimAxis = VrmAimAxis.PositiveX; break;
+                    case "negativex": aimAxis = VrmAimAxis.NegativeX; break;
+                    case "positivey": aimAxis = VrmAimAxis.PositiveY; break;
+                    case "negativey": aimAxis = VrmAimAxis.NegativeY; break;
+                    case "positivez": aimAxis = VrmAimAxis.PositiveZ; break;
+                    case "negativez": aimAxis = VrmAimAxis.NegativeZ; break;
+                    default:
+                        diagnostics.Add(new VrmDiagnostic("node_constraint_unknown_aim_axis",
+                            $"VRMC_node_constraint entry #{index} has unknown aimAxis '{rawAxis}'; defaulted to PositiveZ."));
+                        break;
+                }
+            }
+
+            result.Add(new VrmNodeConstraint
+            {
+                Kind = kind,
+                SourceNodeIndex = source,
+                TargetNodeIndex = destination,
+                Weight = weight,
+                RollAxis = rollAxis,
+                AimAxis = aimAxis
+            });
+        }
+
+        return result;
+    }
+
     private static List<VrmAnimationClip> ParseAnimations(
         JsonElement root,
         AccessorReader reader,
         List<VrmNode> nodes,
         Dictionary<HumanoidBone, int> humanoid,
+        VrmSpecVersion spec,
         Dictionary<int, HumanoidBone> nodeToHumanoid,
-        VrmSpecVersion spec)
+        Dictionary<int, List<string>> expressionNodes,
+        int lookAtNode,
+        bool hasVrma,
+        List<VrmDiagnostic> diagnostics)
     {
         var clips = new List<VrmAnimationClip>();
         if (!root.TryGetProperty("animations", out var animArr) || animArr.ValueKind != JsonValueKind.Array)
@@ -1138,6 +1563,7 @@ public static class VrmLoader
         foreach (var animEl in animArr.EnumerateArray())
         {
             var name = GetString(animEl, "name", $"clip_{idx}");
+            var clipDiagnostics = new List<VrmDiagnostic>();
             var samplers = new List<(int Input, int Output, VrmAnimationInterpolation Interp)>();
             if (animEl.TryGetProperty("samplers", out var sArr) && sArr.ValueKind == JsonValueKind.Array)
             {
@@ -1154,15 +1580,26 @@ public static class VrmLoader
                 }
             }
 
-            var channels = new List<VrmAnimationChannel>();
-            var maxDuration = 0f;
+            var rawChannels = new List<(int SamplerIndex, int NodeIndex, VrmAnimationPath Path, int DefaultStride)>();
             if (animEl.TryGetProperty("channels", out var cArr) && cArr.ValueKind == JsonValueKind.Array)
             {
+                var channelIndex = 0;
                 foreach (var c in cArr.EnumerateArray())
                 {
+                    channelIndex++;
                     var samplerIdx = GetInt(c, "sampler", -1);
-                    if (samplerIdx < 0 || samplerIdx >= samplers.Count) continue;
-                    if (!c.TryGetProperty("target", out var target) || target.ValueKind != JsonValueKind.Object) continue;
+                    if (samplerIdx < 0 || samplerIdx >= samplers.Count)
+                    {
+                        clipDiagnostics.Add(new VrmDiagnostic("animation_invalid_sampler",
+                            $"Animation channel #{channelIndex} references invalid sampler {samplerIdx}; skipped."));
+                        continue;
+                    }
+                    if (!c.TryGetProperty("target", out var target) || target.ValueKind != JsonValueKind.Object)
+                    {
+                        clipDiagnostics.Add(new VrmDiagnostic("animation_missing_target",
+                            $"Animation channel #{channelIndex} has no target object; skipped."));
+                        continue;
+                    }
 
                     var nodeIdx = GetInt(target, "node", -1);
                     var pathStr = GetString(target, "path", string.Empty).ToLowerInvariant();
@@ -1174,39 +1611,181 @@ public static class VrmLoader
                         case "rotation": path = VrmAnimationPath.Rotation; defaultStride = 4; break;
                         case "scale": path = VrmAnimationPath.Scale; defaultStride = 3; break;
                         case "weights": path = VrmAnimationPath.Weights; defaultStride = 1; break;
-                        default: continue;
+                        default:
+                            clipDiagnostics.Add(new VrmDiagnostic("animation_unknown_path",
+                                $"Animation channel #{channelIndex} targets unknown path '{pathStr}'; skipped.",
+                                VrmDiagnosticLevel.Warning, nodeIdx));
+                            continue;
+                    }
+                    rawChannels.Add((samplerIdx, nodeIdx, path, defaultStride));
+                }
+            }
+
+            var consumed = new bool[rawChannels.Count];
+            var channels = new List<VrmAnimationChannel>();
+            var maxDuration = 0f;
+
+            void AddChannel(int rawIndex, VrmAnimationChannelKind kind, HumanoidBone? bone, string expressionName)
+            {
+                var (samplerIndex, nodeIndex, path, defaultStride) = rawChannels[rawIndex];
+                var (inAcc, outAcc, interp) = samplers[samplerIndex];
+                if (inAcc < 0 || outAcc < 0)
+                {
+                    clipDiagnostics.Add(new VrmDiagnostic("animation_invalid_sampler",
+                        $"Animation sampler {samplerIndex} is missing input/output accessors; channel skipped.", VrmDiagnosticLevel.Warning, nodeIndex));
+                    return;
+                }
+
+                var times = reader.ReadScalars(inAcc);
+                var values = reader.ReadFlatFloats(outAcc);
+                if (times.Length == 0 || values.Length == 0)
+                {
+                    clipDiagnostics.Add(new VrmDiagnostic("animation_empty_sampler",
+                        $"Animation sampler {samplerIndex} has no keyframes; channel skipped.", VrmDiagnosticLevel.Warning, nodeIndex));
+                    return;
+                }
+
+                var stride = path == VrmAnimationPath.Weights
+                    ? Math.Max(1, values.Length / Math.Max(1, times.Length * (interp == VrmAnimationInterpolation.CubicSpline ? 3 : 1)))
+                    : defaultStride;
+
+                var previous = -1f;
+                foreach (var time in times)
+                {
+                    if (!float.IsFinite(time) || time < 0f || time <= previous)
+                    {
+                        clipDiagnostics.Add(new("animation_invalid_times", "Key times must be finite, non-negative and strictly increasing.",
+                            VrmDiagnosticLevel.Warning, nodeIndex));
+                        return;
+                    }
+                    previous = time;
+                }
+                maxDuration = MathF.Max(maxDuration, times[^1]);
+                var validNode = (uint)nodeIndex < nodes.Count;
+                channels.Add(new VrmAnimationChannel
+                {
+                    TargetNodeIndex = nodeIndex,
+                    TargetHumanoidBone = bone,
+                    Kind = kind,
+                    ExpressionName = expressionName,
+                    SourceNodeName = validNode ? nodes[nodeIndex].Name : string.Empty,
+                    SourceRestLocalRotation = validNode ? nodes[nodeIndex].LocalRotation : Quaternion.Identity,
+                    SourceRestWorldRotation = validNode ? restWorldRots[nodeIndex] : Quaternion.Identity,
+                    SourceRestParentWorldRotation = validNode ? restParentRots[nodeIndex] : Quaternion.Identity,
+                    SourceRestLocalTranslation = validNode ? nodes[nodeIndex].LocalTranslation : Vector3.Zero,
+                    SourceHipsHeight = srcHipsHeight,
+                    SourceSpecVersion = clipSpec,
+                    Path = path,
+                    Interpolation = interp,
+                    InputTimes = times,
+                    OutputValues = values,
+                    ComponentStride = stride
+                });
+            }
+
+            if (hasVrma)
+            {
+                // 1) VRMA expression nodes: translation.x is the weight; consume the node's translation channel.
+                foreach (var (exprNode, names) in expressionNodes)
+                {
+                    var foundIndex = -1;
+                    for (var i = 0; i < rawChannels.Count; i++)
+                    {
+                        if (consumed[i]) continue;
+                        if (rawChannels[i].NodeIndex == exprNode && rawChannels[i].Path == VrmAnimationPath.Translation)
+                        {
+                            foundIndex = i;
+                            break;
+                        }
                     }
 
-                    var (inAcc, outAcc, interp) = samplers[samplerIdx];
-                    if (inAcc < 0 || outAcc < 0) continue;
-
-                    var times = reader.ReadScalars(inAcc);
-                    var values = reader.ReadFlatFloats(outAcc);
-                    if (times.Length == 0 || values.Length == 0) continue;
-
-                    var stride = path == VrmAnimationPath.Weights
-                        ? Math.Max(1, values.Length / Math.Max(1, times.Length * (interp == VrmAnimationInterpolation.CubicSpline ? 3 : 1)))
-                        : defaultStride;
-
-                    maxDuration = MathF.Max(maxDuration, times[^1]);
-                    HumanoidBone? humanoidBone = nodeToHumanoid.TryGetValue(nodeIdx, out var hb) ? hb : null;
-                    var validNode = nodeIdx >= 0 && nodeIdx < nodes.Count;
-                    channels.Add(new VrmAnimationChannel
+                    if (foundIndex < 0)
                     {
-                        TargetNodeIndex = nodeIdx,
-                        TargetHumanoidBone = humanoidBone,
-                        Path = path,
-                        Interpolation = interp,
-                        InputTimes = times,
-                        OutputValues = values,
-                        ComponentStride = stride,
-                        SourceRestLocalRotation = validNode ? nodes[nodeIdx].LocalRotation : Quaternion.Identity,
-                        SourceRestWorldRotation = validNode ? restWorldRots[nodeIdx] : Quaternion.Identity,
-                        SourceRestParentWorldRotation = validNode ? restParentRots[nodeIdx] : Quaternion.Identity,
-                        SourceRestLocalTranslation = validNode ? nodes[nodeIdx].LocalTranslation : Vector3.Zero,
-                        SourceHipsHeight = srcHipsHeight,
-                        SourceSpecVersion = clipSpec
-                    });
+                        clipDiagnostics.Add(new VrmDiagnostic("vrma_expression_without_channel",
+                            $"VRMA expression node {exprNode} ('{string.Join("', '", names)}') has no translation channel; no expression track emitted.",
+                            VrmDiagnosticLevel.Info, exprNode));
+                        continue;
+                    }
+
+                    consumed[foundIndex] = true;
+                    foreach (var exprName in names)
+                        AddChannel(foundIndex, VrmAnimationChannelKind.Expression, null, exprName);
+                }
+
+                // 2) VRMA lookAt node: its local rotation is a gaze direction, not a raw bone transform.
+                if (lookAtNode >= 0 && lookAtNode < nodes.Count)
+                {
+                    if (nodeToHumanoid.ContainsKey(lookAtNode))
+                    {
+                        clipDiagnostics.Add(new VrmDiagnostic("vrma_lookat_node_is_humanoid",
+                            $"VRMA lookAt node {lookAtNode} is also declared as a humanoid bone; the rotation channel is treated as gaze direction only.",
+                            VrmDiagnosticLevel.Warning, lookAtNode));
+                    }
+
+                    var foundIndex = -1;
+                    for (var i = 0; i < rawChannels.Count; i++)
+                    {
+                        if (consumed[i]) continue;
+                        if (rawChannels[i].NodeIndex == lookAtNode && rawChannels[i].Path == VrmAnimationPath.Rotation)
+                        {
+                            foundIndex = i;
+                            break;
+                        }
+                    }
+
+                    if (foundIndex >= 0)
+                    {
+                        consumed[foundIndex] = true;
+                        AddChannel(foundIndex, VrmAnimationChannelKind.LookAt, null, string.Empty);
+                    }
+                }
+
+                // 3) Everything else: humanoid bones retarget by bone; leftover raw nodes stay Node kind
+                //    (and the sampler refuses them for another character).
+                for (var i = 0; i < rawChannels.Count; i++)
+                {
+                    if (consumed[i]) continue;
+                    var (_, nodeIndex, path, _) = rawChannels[i];
+                    if (expressionNodes.ContainsKey(nodeIndex))
+                    {
+                        clipDiagnostics.Add(new VrmDiagnostic("expression_node_channel_ignored",
+                            $"VRMA channel ({path}) on expression node {nodeIndex} is not a translation weight channel; skipped.",
+                            VrmDiagnosticLevel.Warning, nodeIndex));
+                        continue;
+                    }
+                    if (nodeIndex == lookAtNode)
+                    {
+                        clipDiagnostics.Add(new VrmDiagnostic("lookat_node_channel_ignored",
+                            $"VRMA channel ({path}) on lookAt node {lookAtNode} is not a rotation gaze channel; skipped.",
+                            VrmDiagnosticLevel.Warning, nodeIndex));
+                        continue;
+                    }
+
+                    if (nodeToHumanoid.TryGetValue(nodeIndex, out var bone))
+                    {
+                        if (path == VrmAnimationPath.Scale)
+                        {
+                            clipDiagnostics.Add(new VrmDiagnostic("vrma_humanoid_scale_channel",
+                                $"VRMA humanoid channel animates scale on node {nodeIndex} ({bone}); humanoid tracks should not animate scale.",
+                                VrmDiagnosticLevel.Warning, nodeIndex));
+                        }
+                        AddChannel(i, VrmAnimationChannelKind.Humanoid, bone, string.Empty);
+                    }
+                    else
+                    {
+                        AddChannel(i, VrmAnimationChannelKind.Node, null, string.Empty);
+                    }
+                }
+            }
+            else
+            {
+                for (var i = 0; i < rawChannels.Count; i++)
+                {
+                    var nodeIndex = rawChannels[i].NodeIndex;
+                    if (nodeToHumanoid.TryGetValue(nodeIndex, out var bone))
+                        AddChannel(i, VrmAnimationChannelKind.Humanoid, bone, string.Empty);
+                    else
+                        AddChannel(i, VrmAnimationChannelKind.Node, null, string.Empty);
                 }
             }
 
@@ -1214,8 +1793,11 @@ public static class VrmLoader
             {
                 Name = name,
                 Duration = maxDuration,
-                Channels = channels
+                Channels = channels,
+                IsVrma = hasVrma,
+                Diagnostics = clipDiagnostics
             });
+            diagnostics.AddRange(clipDiagnostics);
             idx++;
         }
 

@@ -98,3 +98,7 @@ public sealed class CharacterAssetManifest
             : Path.GetFullPath(Path.Combine(manifestDirectory, relativePath));
     }
 }
+
+/// <summary>Identity of the model bytes actually parsed. Null hash means an in-memory document or fallback.</summary>
+public sealed record CharacterAssetReport(string? ModelPath, string? ModelSha256, bool UsedPlaceholder,
+    IReadOnlyList<string> Warnings);

@@ -12,8 +12,16 @@ public sealed class AvatarPose
     private readonly Quaternion[] _restWorldRotations;
     private readonly Quaternion[] _restParentWorldRotations;
     private readonly Dictionary<string, float> _expressionWeights = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, float> _animationExpressionWeights = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<int, float[]> _animationMorphWeights = new();
     private readonly float[][] _meshMorphWeights;
-    private readonly float[][] _animatedMorphWeights;
+    private readonly VrmMaterialState[] _materials;
+    private readonly Dictionary<string, float> _driveWeights = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, float> _effectiveWeights = new(StringComparer.OrdinalIgnoreCase);
+    private float _lookAtOverrideFactor = 1f;
+    private Vector3 _rootPosition;
+    private float _rootYawRadians;
+    private float _rootScale = 1f;
 
     public AvatarPose(VrmDocument document)
     {
@@ -28,8 +36,8 @@ public sealed class AvatarPose
         _restParentWorldRotations = new Quaternion[count];
         ComputeLocalRestRotations(document.Nodes, _topologicalOrder, _restWorldRotations, _restParentWorldRotations);
 
+        _materials = document.Materials.Select(VrmMaterialState.Rest).ToArray();
         _meshMorphWeights = new float[document.Meshes.Count][];
-        _animatedMorphWeights = new float[document.Meshes.Count][];
         for (var i = 0; i < document.Meshes.Count; i++)
         {
             var maxTargets = document.Meshes[i].Primitives.Count > 0
@@ -37,7 +45,6 @@ public sealed class AvatarPose
                 : 0;
             var len = Math.Max(maxTargets, document.Meshes[i].DefaultMorphWeights.Length);
             _meshMorphWeights[i] = new float[len];
-            _animatedMorphWeights[i] = new float[len];
         }
 
         RootYawRadians = document.DefaultForwardYawRadians;
@@ -56,14 +63,10 @@ public sealed class AvatarPose
     public Quaternion GetRestParentWorldRotation(int nodeIndex) =>
         nodeIndex >= 0 && nodeIndex < _restParentWorldRotations.Length ? _restParentWorldRotations[nodeIndex] : Quaternion.Identity;
 
-    public void SetAnimatedMorphWeights(int meshIndex, ReadOnlySpan<float> weights, float blendWeight)
-    {
-        if (meshIndex < 0 || meshIndex >= _animatedMorphWeights.Length) return;
-        var dst = _animatedMorphWeights[meshIndex];
-        var len = Math.Min(dst.Length, weights.Length);
-        for (var i = 0; i < len; i++)
-            dst[i] = Math.Clamp(dst[i] + (weights[i] - dst[i]) * blendWeight, 0f, 1f);
-    }
+    // Compatibility name for callers using the original animation API. Both paths feed the
+    // same layer, so authored defaults are not added to absolute glTF weights a second time.
+    public void SetAnimatedMorphWeights(int meshIndex, ReadOnlySpan<float> weights, float blendWeight) =>
+        SetAnimationMorphWeights(meshIndex, weights, blendWeight);
 
     public VrmDocument Document { get; }
     public Vector3[] LocalTranslations { get; }
@@ -71,9 +74,43 @@ public sealed class AvatarPose
     public Vector3[] LocalScales { get; }
     public Matrix4x4[] WorldMatrices { get; }
 
-    public Vector3 RootPosition { get; set; } = Vector3.Zero;
-    public float RootYawRadians { get; set; }
-    public float RootScale { get; set; } = 1f;
+    public Vector3 RootPosition
+    {
+        get => _rootPosition;
+        set
+        {
+            if (VrmMath.IsFinite(value)) _rootPosition = value;
+        }
+    }
+
+    public float RootYawRadians
+    {
+        get => _rootYawRadians;
+        set
+        {
+            if (float.IsFinite(value)) _rootYawRadians = value;
+        }
+    }
+
+    public float RootScale
+    {
+        get => _rootScale;
+        set
+        {
+            if (float.IsFinite(value) && value > 0f) _rootScale = value;
+        }
+    }
+
+    /// <summary>Semantic gaze direction sampled from a VRMA <c>lookAt</c> node channel, in degrees (yaw around +Y, pitch up positive).</summary>
+    public float AnimationLookAtYawDegrees { get; private set; }
+    public float AnimationLookAtPitchDegrees { get; private set; }
+    public bool HasAnimationLookAt { get; private set; }
+
+    /// <summary>
+    /// VRM 1.0 <c>overrideLookAt</c> attenuation factor computed from the current expression weights
+    /// (1 = no override, 0 = fully blocked). Callers that drive host LookAt can multiply by this.
+    /// </summary>
+    public float LookAtOverrideFactor => _lookAtOverrideFactor;
 
     public Matrix4x4 RootTransform =>
         Matrix4x4.CreateScale(RootScale)
@@ -89,13 +126,20 @@ public sealed class AvatarPose
             LocalRotations[i] = n.LocalRotation;
             LocalScales[i] = n.LocalScale;
         }
-        for (var m = 0; m < _animatedMorphWeights.Length; m++)
-            Array.Clear(_animatedMorphWeights[m]);
+
+        // Animation layers are per-frame sample output; the host expression layer is persistent.
+        _driveWeights.Clear();
+        _animationExpressionWeights.Clear();
+        _animationMorphWeights.Clear();
+        HasAnimationLookAt = false;
+        AnimationLookAtYawDegrees = 0f;
+        AnimationLookAtPitchDegrees = 0f;
+        _lookAtOverrideFactor = ComputeLookAtOverrideFactor();
     }
 
     public void SetExpressionWeight(string expressionName, float weight)
     {
-        if (string.IsNullOrWhiteSpace(expressionName)) return;
+        if (string.IsNullOrWhiteSpace(expressionName) || !float.IsFinite(weight)) return;
         var clamped = Math.Clamp(weight, 0f, 1f);
         if (clamped <= 1e-5f)
             _expressionWeights.Remove(expressionName);
@@ -103,16 +147,206 @@ public sealed class AvatarPose
             _expressionWeights[expressionName] = clamped;
     }
 
-    public float GetExpressionWeight(string expressionName) =>
-        _expressionWeights.TryGetValue(expressionName, out var w) ? w : 0f;
+    /// <summary>
+    /// Combined input expression weight: the host layer (<see cref="SetExpressionWeight"/>) and the
+    /// animation layer (<see cref="SetAnimationExpressionWeight"/>) merge per name with max().
+    /// </summary>
+    public float GetExpressionWeight(string expressionName)
+    {
+        if (string.IsNullOrWhiteSpace(expressionName)) return 0f;
+        if (_driveWeights.TryGetValue(expressionName, out var v)) return v;
+        var host = _expressionWeights.TryGetValue(expressionName, out var h) && float.IsFinite(h) ? h : 0f;
+        var anim = _animationExpressionWeights.TryGetValue(expressionName, out var a) && float.IsFinite(a) ? a : 0f;
+        return MathF.Max(host, anim);
+    }
 
-    public void ClearExpressions() => _expressionWeights.Clear();
+    /// <summary>Writes one expression weight into the per-frame animation layer (VRMA expression channels).</summary>
+    public void SetAnimationExpressionWeight(string expressionName, float weight)
+    {
+        if (string.IsNullOrWhiteSpace(expressionName) || !float.IsFinite(weight)) return;
+        var clamped = Math.Clamp(weight, 0f, 1f);
+        if (clamped <= 1e-5f)
+            _animationExpressionWeights.Remove(expressionName);
+        else
+            _animationExpressionWeights[expressionName] = clamped;
+    }
+
+    public float GetAnimationExpressionWeight(string expressionName) =>
+        !string.IsNullOrWhiteSpace(expressionName) && _animationExpressionWeights.TryGetValue(expressionName, out var w) && float.IsFinite(w) ? w : 0f;
+
+    public void ClearAnimationExpressionWeights() => _animationExpressionWeights.Clear();
+    internal void OverrideDriveWeight(string key, float value) => _driveWeights[key] = Math.Clamp(value, 0, 1);
+    internal void RefreshGazeOverride() => _lookAtOverrideFactor = ComputeLookAtOverrideFactor();
+
+    public VrmMaterialState GetMaterial(int index, VrmMaterial fallback) =>
+        (uint)index < _materials.Length ? _materials[index] : VrmMaterialState.Rest(fallback);
+
+    /// <summary>Clears all expression weights, including per-frame animation channels.</summary>
+    public void ClearExpressions()
+    {
+        _expressionWeights.Clear();
+        _driveWeights.Clear();
+        _animationExpressionWeights.Clear();
+    }
+
+    /// <summary>Clears only the persistent host layer (used by ExpressionController per frame).</summary>
+    public void ClearHostExpressionWeights() => _expressionWeights.Clear();
+
+    /// <summary>
+    /// Expression weight after VRM 1.0 binary quantisation and overrideBlink / overrideLookAt /
+    /// overrideMouth validation. Names not declared on the document fall back to the raw input weight.
+    /// </summary>
+    public float GetResolvedExpressionWeight(string expressionName)
+    {
+        if (string.IsNullOrWhiteSpace(expressionName)) return 0f;
+        var effective = ComputeEffectiveExpressionWeights();
+        return effective.TryGetValue(expressionName, out var weight)
+            ? weight
+            : Math.Clamp(GetExpressionWeight(expressionName), 0f, 1f);
+    }
+
+    /// <summary>
+    /// Writes per-mesh morph weights sampled from a plain glTF <c>weights</c> channel. Stored in the
+    /// per-frame animation layer and cleared by <see cref="ResetToRestPose"/>.
+    /// </summary>
+    public void SetAnimationMorphWeights(int meshIndex, ReadOnlySpan<float> weights, float blendWeight)
+    {
+        if (meshIndex < 0 || meshIndex >= _meshMorphWeights.Length || weights.IsEmpty || !float.IsFinite(blendWeight)) return;
+        var target = _meshMorphWeights[meshIndex];
+        if (!_animationMorphWeights.TryGetValue(meshIndex, out var anim))
+        {
+            anim = new float[target.Length];
+            var defaults = Document.Meshes[meshIndex].DefaultMorphWeights;
+            for (var i = 0; i < Math.Min(anim.Length, defaults.Length); i++)
+            {
+                var value = defaults[i];
+                anim[i] = float.IsFinite(value) ? value : 0f;
+            }
+            _animationMorphWeights[meshIndex] = anim;
+        }
+
+        var blend = Math.Clamp(blendWeight, 0f, 1f);
+        var count = Math.Min(anim.Length, weights.Length);
+        for (var i = 0; i < count; i++)
+        {
+            var sampled = weights[i];
+            if (!float.IsFinite(sampled)) continue;
+            var blended = anim[i] + (sampled - anim[i]) * blend;
+            if (float.IsFinite(blended)) anim[i] = blended;
+        }
+    }
+
+    public ReadOnlySpan<float> GetAnimationMorphWeights(int meshIndex) =>
+        _animationMorphWeights.TryGetValue(meshIndex, out var weights) ? weights : ReadOnlySpan<float>.Empty;
+
+    public void ClearAnimationMorphWeights() => _animationMorphWeights.Clear();
+
+    /// <summary>
+    /// Applies semantic VRMA gaze using the document's bone or expression range maps.
+    /// Without an authored map, uses the procedural eye/neck/head split.
+    /// </summary>
+    public void ApplyAnimationLookAtDegrees(float yawDegrees, float pitchDegrees, float weight = 1f)
+    {
+        if (!float.IsFinite(weight) || !float.IsFinite(yawDegrees) || !float.IsFinite(pitchDegrees))
+            return;
+        weight = Math.Clamp(weight, 0f, 1f);
+        if (weight <= 1e-4f)
+            return;
+
+        HasAnimationLookAt = true;
+        AnimationLookAtYawDegrees = yawDegrees;
+        AnimationLookAtPitchDegrees = pitchDegrees;
+        _lookAtOverrideFactor = ComputeLookAtOverrideFactor();
+        var scale = weight * _lookAtOverrideFactor;
+        var spec = Document.LookAt;
+        if (scale <= 1e-5f && !spec.ExpressionMode) return;
+        // A recorded humanoid clip already supplies neck and head rotations. For an authored VRM
+        // range map, applying the procedural head-follow distribution again displaces eyes and jaw.
+        if (TryApplyMappedGaze(yawDegrees, pitchDegrees, weight)) return;
+        var yaw = Math.Clamp(yawDegrees * scale, -spec.HeadMaxYawDegrees, spec.HeadMaxYawDegrees);
+        var pitch = Math.Clamp(pitchDegrees * scale, -spec.HeadMaxPitchDegrees, spec.HeadMaxPitchDegrees);
+        var forwardSign = Document.Metadata.SpecVersion == VrmSpecVersion.Vrm0 ? -1f : 1f;
+
+        // Mirror LookAtSolver default distribution so clip gaze and host LookAt look consistent.
+        const float headFollowWeight = 0.65f;
+        const float eyeFollowWeight = 0.85f;
+        var headYawRad = yaw * headFollowWeight * VrmMath.DegToRad;
+        var headPitchRad = -pitch * headFollowWeight * VrmMath.DegToRad * forwardSign;
+
+        if (Document.TryGetHumanoidNode(HumanoidBone.Neck, out var neckIdx))
+        {
+            var qNeck = Quaternion.CreateFromYawPitchRoll(headYawRad * 0.35f, headPitchRad * 0.35f, 0f);
+            LocalRotations[neckIdx] = VrmMath.SafeNormalize(LocalRotations[neckIdx] * qNeck);
+        }
+
+        if (Document.TryGetHumanoidNode(HumanoidBone.Head, out var headIdx))
+        {
+            var qHead = Quaternion.CreateFromYawPitchRoll(headYawRad * 0.65f, headPitchRad * 0.65f, 0f);
+            LocalRotations[headIdx] = VrmMath.SafeNormalize(LocalRotations[headIdx] * qHead);
+        }
+
+        var eyeYawMax = MathF.Min(spec.HorizontalInnerMaxDegrees, spec.HorizontalOuterMaxDegrees);
+        var eyePitchUp = spec.VerticalUpMaxDegrees;
+        var eyePitchDown = spec.VerticalDownMaxDegrees;
+        var clampedEyeYaw = Math.Clamp(yaw * eyeFollowWeight, -eyeYawMax, eyeYawMax) * VrmMath.DegToRad;
+        var clampedEyePitch = -Math.Clamp(pitch * eyeFollowWeight, -eyePitchDown, eyePitchUp) * VrmMath.DegToRad * forwardSign;
+        var qEye = Quaternion.CreateFromYawPitchRoll(clampedEyeYaw, clampedEyePitch, 0f);
+
+        if (Document.TryGetHumanoidNode(HumanoidBone.LeftEye, out var leftEye))
+            LocalRotations[leftEye] = VrmMath.SafeNormalize(LocalRotations[leftEye] * qEye);
+        if (Document.TryGetHumanoidNode(HumanoidBone.RightEye, out var rightEye))
+            LocalRotations[rightEye] = VrmMath.SafeNormalize(LocalRotations[rightEye] * qEye);
+    }
+
+    internal bool TryApplyMappedGaze(float yawDegrees, float pitchDegrees, float weight)
+    {
+        var spec = Document.LookAt;
+        if (spec.InputMaxDegrees is not { } limits) return false;
+        static float Map(float degrees, float input, float output) => Math.Clamp(degrees / MathF.Max(.0001f, input), -1f, 1f) * output;
+        var inner = Map(yawDegrees, limits.X, spec.HorizontalInnerMaxDegrees);
+        var outer = Map(yawDegrees, limits.Y, spec.HorizontalOuterMaxDegrees);
+        var vertical = pitchDegrees > 0 ? Map(pitchDegrees, limits.Z, spec.VerticalUpMaxDegrees)
+            : Map(pitchDegrees, limits.W, spec.VerticalDownMaxDegrees);
+        if (spec.ExpressionMode)
+        {
+            // Never put clip output in the host layer: ExpressionController refreshes it
+            // after sampling. ResolveMorphWeights applies the group override exactly once.
+            void SetDirection(string name, float target) => SetAnimationExpressionWeight(name,
+                float.Lerp(GetAnimationExpressionWeight(name), Math.Clamp(target, 0f, 1f), weight));
+            SetDirection("lookLeft", outer);
+            SetDirection("lookRight", -outer);
+            SetDirection("lookUp", vertical);
+            SetDirection("lookDown", -vertical);
+        }
+        else
+        {
+            var scale = weight * _lookAtOverrideFactor;
+            void RotateEye(HumanoidBone bone, float horizontal)
+            {
+                if (!Document.TryGetHumanoidNode(bone, out var index)) return;
+                var q = Quaternion.CreateFromYawPitchRoll(horizontal * scale * VrmMath.DegToRad,
+                    -vertical * scale * VrmMath.DegToRad, 0);
+                LocalRotations[index] = VrmMath.SafeNormalize(LocalRotations[index] * q);
+            }
+            RotateEye(HumanoidBone.LeftEye, yawDegrees > 0 ? outer : inner);
+            RotateEye(HumanoidBone.RightEye, yawDegrees > 0 ? inner : outer);
+        }
+        return true;
+    }
 
     public void EvaluateWorldMatrices()
+    {
+        EvaluateWorldMatricesCore();
+        if (Document.NodeConstraints.Count > 0)
+            NodeConstraintSolver.ApplyConstraints(this);
+    }
+
+    internal void EvaluateWorldMatricesCore()
     {
         var root = RootTransform;
         foreach (var nodeIndex in _topologicalOrder)
         {
+            SanitizeLocalTransform(nodeIndex);
             var local = VrmMath.ComposeTrs(
                 LocalTranslations[nodeIndex],
                 LocalRotations[nodeIndex],
@@ -131,12 +365,42 @@ public sealed class AvatarPose
         while (stack.Count > 0)
         {
             var idx = stack.Pop();
+            SanitizeLocalTransform(idx);
             var local = VrmMath.ComposeTrs(LocalTranslations[idx], LocalRotations[idx], LocalScales[idx]);
             var parent = Document.Nodes[idx].ParentIndex;
             WorldMatrices[idx] = parent >= 0 ? local * WorldMatrices[parent] : local * root;
             var children = Document.Nodes[idx].Children;
             for (var c = children.Length - 1; c >= 0; c--)
                 stack.Push(children[c]);
+        }
+    }
+
+    private void SanitizeLocalTransform(int nodeIndex)
+    {
+        var node = Document.Nodes[nodeIndex];
+        var translation = LocalTranslations[nodeIndex];
+        if (!VrmMath.IsFinite(translation))
+        {
+            var rest = node.LocalTranslation;
+            LocalTranslations[nodeIndex] = VrmMath.IsFinite(rest) ? rest : Vector3.Zero;
+        }
+
+        var rotation = LocalRotations[nodeIndex];
+        if (!VrmMath.IsRotation(rotation))
+        {
+            var rest = node.LocalRotation;
+            LocalRotations[nodeIndex] = VrmMath.IsRotation(rest) ? VrmMath.SafeNormalize(rest) : Quaternion.Identity;
+        }
+        else if (MathF.Abs(rotation.LengthSquared() - 1f) > 1e-4f)
+        {
+            LocalRotations[nodeIndex] = VrmMath.SafeNormalize(rotation);
+        }
+
+        var scale = LocalScales[nodeIndex];
+        if (!VrmMath.IsFinite(scale))
+        {
+            var rest = node.LocalScale;
+            LocalScales[nodeIndex] = VrmMath.IsFinite(rest) ? rest : Vector3.One;
         }
     }
 
@@ -160,25 +424,49 @@ public sealed class AvatarPose
         for (var m = 0; m < _meshMorphWeights.Length; m++)
         {
             var target = _meshMorphWeights[m];
+            Array.Clear(target);
             var defaults = Document.Meshes[m].DefaultMorphWeights;
-            var animated = _animatedMorphWeights[m];
-            for (var i = 0; i < target.Length; i++)
+            for (var i = 0; i < Math.Min(target.Length, defaults.Length); i++)
             {
-                var baseW = i < defaults.Length ? defaults[i] : 0f;
-                target[i] = Math.Clamp(baseW + animated[i], 0f, 1f);
+                var value = defaults[i];
+                target[i] = float.IsFinite(value) ? value : 0f;
+            }
+
+            if (_animationMorphWeights.TryGetValue(m, out var animated))
+            {
+                var count = Math.Min(target.Length, animated.Length);
+                for (var i = 0; i < count; i++)
+                {
+                    var value = animated[i];
+                    if (float.IsFinite(value)) target[i] = value;
+                }
             }
         }
 
-        foreach (var (name, rawWeight) in _expressionWeights)
+        for (int i = 0; i < _materials.Length; i++) _materials[i] = VrmMaterialState.Rest(Document.Materials[i]);
+        var effective = ComputeEffectiveExpressionWeights();
+        foreach (var (name, rawWeight) in effective)
         {
+            if (!float.IsFinite(rawWeight) || rawWeight <= 1e-6f) continue;
             if (!Document.Expressions.TryGetValue(name, out var expr)) continue;
-            var effective = expr.IsBinary ? (rawWeight >= 0.5f ? 1f : 0f) : rawWeight;
+            foreach (var material in expr.MaterialBindings)
+            {
+                var index = material.MaterialIndex;
+                if ((uint)index < _materials.Length)
+                    _materials[index] = _materials[index].Apply(Document.Materials[index], material, rawWeight);
+            }
             foreach (var bind in expr.MorphBindings)
             {
                 if (bind.MeshIndex < 0 || bind.MeshIndex >= _meshMorphWeights.Length) continue;
                 var weights = _meshMorphWeights[bind.MeshIndex];
                 if (bind.MorphTargetIndex < 0 || bind.MorphTargetIndex >= weights.Length) continue;
-                weights[bind.MorphTargetIndex] = Math.Clamp(weights[bind.MorphTargetIndex] + bind.Weight * effective, 0f, 1f);
+                if (!float.IsFinite(bind.Weight)) continue;
+                var addition = bind.Weight * rawWeight;
+                if (!float.IsFinite(addition)) continue;
+                var current = weights[bind.MorphTargetIndex];
+                if (!float.IsFinite(current)) current = 0f;
+                var next = current + addition;
+                weights[bind.MorphTargetIndex] = Math.Clamp(float.IsFinite(next) ? next : current, 0f, 1f);
             }
         }
     }
@@ -213,11 +501,93 @@ public sealed class AvatarPose
         foreach (var idx in topoOrder)
         {
             var parent = nodes[idx].ParentIndex;
-            var pRot = parent >= 0 ? worldRots[parent] : Quaternion.Identity;
+            var pRot = (uint)parent < worldRots.Length ? worldRots[parent] : Quaternion.Identity;
             parentRots[idx] = pRot;
             worldRots[idx] = VrmMath.SafeNormalize(pRot * nodes[idx].LocalRotation);
         }
     }
+
+    private Dictionary<string, float> ComputeEffectiveExpressionWeights()
+    {
+        var effective = _effectiveWeights;
+        effective.Clear();
+        float blinkRate = 0f, lookAtRate = 0f, mouthRate = 0f;
+
+        foreach (var (name, expr) in Document.Expressions)
+        {
+            var rawInput = GetExpressionWeight(name);
+            var input = float.IsFinite(rawInput) ? Math.Clamp(rawInput, 0f, 1f) : 0f;
+            var weight = expr.IsBinary ? (input >= 0.5f ? 1f : 0f) : input;
+            effective[name] = weight;
+
+            if (!VrmExpressionKinds.IsBlink(name))
+                blinkRate += OverrideRate(expr.OverrideBlink, weight);
+            if (!VrmExpressionKinds.IsLookAt(name))
+                lookAtRate += OverrideRate(expr.OverrideLookAt, weight);
+            if (!VrmExpressionKinds.IsMouth(name))
+                mouthRate += OverrideRate(expr.OverrideMouth, weight);
+        }
+
+        blinkRate = Math.Clamp(blinkRate, 0f, 1f);
+        lookAtRate = Math.Clamp(lookAtRate, 0f, 1f);
+        mouthRate = Math.Clamp(mouthRate, 0f, 1f);
+        _lookAtOverrideFactor = 1f - lookAtRate;
+
+        if (blinkRate <= 1e-6f && lookAtRate <= 1e-6f && mouthRate <= 1e-6f)
+            return effective;
+
+        var blinkFactor = 1f - blinkRate;
+        var lookAtFactor = 1f - lookAtRate;
+        var mouthFactor = 1f - mouthRate;
+        foreach (var name in Document.Expressions.Keys)
+        {
+            if (!Document.Expressions.TryGetValue(name, out var expr)) continue;
+            float factor;
+            if (VrmExpressionKinds.IsBlink(name))
+                factor = blinkFactor;
+            else if (VrmExpressionKinds.IsLookAt(name))
+                factor = lookAtFactor;
+            else if (VrmExpressionKinds.IsMouth(name))
+                factor = mouthFactor;
+            else
+                continue;
+
+            if (factor >= 1f - 1e-6f) continue;
+            if (expr.IsBinary)
+            {
+                effective[name] = 0f;
+            }
+            else
+            {
+                var scaled = effective[name] * factor;
+                effective[name] = float.IsFinite(scaled) ? scaled : 0f;
+            }
+        }
+
+        return effective;
+    }
+
+    private float ComputeLookAtOverrideFactor()
+    {
+        var lookAtRate = 0f;
+        foreach (var (name, expr) in Document.Expressions)
+        {
+            if (VrmExpressionKinds.IsLookAt(name)) continue;
+            var rawInput = GetExpressionWeight(name);
+            var input = float.IsFinite(rawInput) ? Math.Clamp(rawInput, 0f, 1f) : 0f;
+            var weight = expr.IsBinary ? (input >= 0.5f ? 1f : 0f) : input;
+            var rate = OverrideRate(expr.OverrideLookAt, weight);
+            if (float.IsFinite(rate)) lookAtRate += rate;
+        }
+        return 1f - Math.Clamp(lookAtRate, 0f, 1f);
+    }
+
+    private static float OverrideRate(VrmExpressionOverride kind, float weight) => kind switch
+    {
+        VrmExpressionOverride.Block => weight > 0f ? 1f : 0f,
+        VrmExpressionOverride.Blend => weight,
+        _ => 0f
+    };
 
     private static int[] BuildTopologicalOrder(IReadOnlyList<VrmNode> nodes)
     {

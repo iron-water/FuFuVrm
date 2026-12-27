@@ -1,0 +1,15 @@
+{
+  "name": "fufuvrm-assetcheck",
+  "version": "1.0.0",
+  "private": true,
+  "description": "FuFuVrm A1 cross-implementation verification tools: offline VRM 1.0 test mannequin generator, pinned three-vrm reference capture and transparent foreground image diff.",
+  "type": "module",
+  "license": "MIT",
+  "dependencies": {
+    "@pixiv/three-vrm": "3.7.0",
+    "@pixiv/three-vrm-animation": "3.7.0",
+    "playwright-core": "1.66.1",
+    "pngjs": "7.0.0",
+    "three": "0.188.0"
+  }
+}

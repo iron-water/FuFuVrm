@@ -1,5 +1,4 @@
 using System.Numerics;
-using System.Runtime.InteropServices;
 using Avalonia.OpenGL;
 using SkiaSharp;
 
@@ -7,28 +6,38 @@ namespace FuFuVrm.Avalonia;
 
 /// <summary>
 /// OpenGL ES 3.0 / Desktop OpenGL 3.3 GPU renderer for <see cref="VrmDocument"/> with
-/// two-pass inverted-hull comic ink outlines + NPR Pop-Art / Cel-Toon shading, morph target
-/// updates, and automatic CPU skinning fallback when a single skin exceeds 128 GPU joints.
+/// two-pass inverted-hull comic ink outlines + NPR Pop-Art / Cel-Toon shading, MToon shade-texture
+/// (ShadeTextureIndex) shading, glTF vertex colors, morph target updates, back-to-front sorted
+/// alpha-blend compositing, an optional ground shadow pass, and automatic CPU skinning fallback
+/// when a single skin exceeds 128 GPU joints.
 /// </summary>
 internal sealed unsafe class GlAvatarRenderer : IDisposable
 {
-    private const int FloatsPerVertex = 16; // pos(3) + norm(3) + uv(2) + joints(4) + weights(4)
+    private const int FloatsPerVertex = 20; // pos(3) + norm(3) + uv(2) + joints(4) + weights(4) + color(4)
     private const int VertexStrideBytes = FloatsPerVertex * sizeof(float);
 
     private readonly GlProcTable _procs;
-    private readonly bool _isOpenGlEs;
     private readonly int _toonProgram;
     private readonly int _outlineProgram;
+    private readonly int _toonUv, _outlineUv;
+    private readonly int _groundProgram;
     private readonly int _whiteTexture;
+    private readonly int _groundVao;
 
     private readonly ToonUniforms _toonLoc;
     private readonly OutlineUniforms _outlineLoc;
+    private readonly GroundShadowUniforms _groundLoc;
 
     private VrmDocument? _uploadedDocument;
     private readonly List<int> _textures = [];
     private readonly List<GpuPrimitive> _primitives = [];
     private Matrix4x4[] _bonePalette = new Matrix4x4[ToonShaderSource.MaxGpuBones];
+    private Vector3[] _drawCenters = [];
+    private int[] _drawOrder = [];
     private bool _disposed;
+
+    /// <summary>Missing/undecodable texture diagnostics for the last uploaded document (view-facing hook).</summary>
+    internal MaterialDiagnosticsReport LastMaterialReport { get; private set; } = MaterialDiagnosticsReport.Empty;
 
     private sealed class GpuPrimitive
     {
@@ -37,12 +46,16 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         public required int SkinIndex;
         public required VrmPrimitive Source;
         public required VrmMaterial Material;
+        public required MaterialRenderPlan Plan;
         public required int Vao;
         public required int Vbo;
         public required int Ebo;
         public required int IndexCount;
         public required bool DynamicVertexBuffer;
         public required bool UseCpuSkinning;
+        public required int BaseTextureId;
+        public required int ShadeTextureId;
+        public required Vector3 BindSpaceCenter;
         public float[]? ScratchVertices;
         public float[]? LastMorphWeights;
         public bool MorphDirty;
@@ -50,8 +63,9 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
 
     private readonly record struct ToonUniforms(
         int ViewProj, int Model, int UseSkinning, int Bones,
-        int BaseTex, int BaseColor, int ShadeColor, int EmissiveColor,
-        int AlphaMode, int AlphaCutoff, int IsUnlit,
+        int BaseTex, int ShadeTex, int UseShadeTexture,
+        int BaseColor, int ShadeColor, int EmissiveColor,
+        int AlphaMode, int AlphaCutoff, int AlphaToCoverage, int IsUnlit,
         int CameraPos, int LightDir, int ShadowThreshold, int ShadowSmoothness, int ShadowTintStrength,
         int RimColor, int RimIntensity, int RimPower,
         int SecondaryRimColor, int SecondaryRimIntensity,
@@ -59,64 +73,99 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
 
     private readonly record struct OutlineUniforms(
         int ViewProj, int Model, int UseSkinning, int Bones,
-        int OutlineWidth, int BaseTex, int OutlineColor, int AlphaMode, int AlphaCutoff);
+        int OutlineWidth, int BaseTex, int OutlineColor, int AlphaMode, int AlphaCutoff, int AlphaToCoverage);
 
-    private GlAvatarRenderer(GlProcTable procs, bool isOpenGlEs, int toonProgram, int outlineProgram, int whiteTexture)
+    private readonly record struct GroundShadowUniforms(
+        int ViewProj, int GroundCenter, int GroundHalfExtent, int ShadowColor, int ShadowOpacity)
+    {
+        public static GroundShadowUniforms Unavailable { get; } = new(-1, -1, -1, -1, -1);
+    }
+
+    private GlAvatarRenderer(
+        GlProcTable procs,
+        int toonProgram,
+        int outlineProgram,
+        int groundProgram,
+        int whiteTexture,
+        int groundVao)
     {
         _procs = procs;
-        _isOpenGlEs = isOpenGlEs;
         _toonProgram = toonProgram;
         _outlineProgram = outlineProgram;
+        _groundProgram = groundProgram;
         _whiteTexture = whiteTexture;
+        _groundVao = groundVao;
 
         var gl = procs.Gl;
+        _toonUv = gl.GetUniformLocationString(toonProgram, MaterialShaderContract.ExpressionST);
+        _outlineUv = gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.ExpressionST);
         _toonLoc = new ToonUniforms(
-            gl.GetUniformLocationString(toonProgram, "uViewProj"),
-            gl.GetUniformLocationString(toonProgram, "uModel"),
-            gl.GetUniformLocationString(toonProgram, "uUseSkinning"),
-            gl.GetUniformLocationString(toonProgram, "uBones[0]"),
-            gl.GetUniformLocationString(toonProgram, "uBaseTex"),
-            gl.GetUniformLocationString(toonProgram, "uBaseColor"),
-            gl.GetUniformLocationString(toonProgram, "uShadeColor"),
-            gl.GetUniformLocationString(toonProgram, "uEmissiveColor"),
-            gl.GetUniformLocationString(toonProgram, "uAlphaMode"),
-            gl.GetUniformLocationString(toonProgram, "uAlphaCutoff"),
-            gl.GetUniformLocationString(toonProgram, "uIsUnlit"),
-            gl.GetUniformLocationString(toonProgram, "uCameraPos"),
-            gl.GetUniformLocationString(toonProgram, "uLightDir"),
-            gl.GetUniformLocationString(toonProgram, "uShadowThreshold"),
-            gl.GetUniformLocationString(toonProgram, "uShadowSmoothness"),
-            gl.GetUniformLocationString(toonProgram, "uShadowTintStrength"),
-            gl.GetUniformLocationString(toonProgram, "uRimColor"),
-            gl.GetUniformLocationString(toonProgram, "uRimIntensity"),
-            gl.GetUniformLocationString(toonProgram, "uRimPower"),
-            gl.GetUniformLocationString(toonProgram, "uSecondaryRimColor"),
-            gl.GetUniformLocationString(toonProgram, "uSecondaryRimIntensity"),
-            gl.GetUniformLocationString(toonProgram, "uHalftoneStrength"),
-            gl.GetUniformLocationString(toonProgram, "uHalftoneScale"),
-            gl.GetUniformLocationString(toonProgram, "uScanlineStrength"),
-            gl.GetUniformLocationString(toonProgram, "uSaturationBoost"),
-            gl.GetUniformLocationString(toonProgram, "uTime"));
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.ViewProj),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.Model),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.UseSkinning),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.Bones + "[0]"),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.BaseTex),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.ShadeTex),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.UseShadeTexture),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.BaseColor),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.ShadeColor),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.EmissiveColor),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.AlphaMode),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.AlphaCutoff),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.AlphaToCoverage),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.IsUnlit),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.CameraPos),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.LightDir),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.ShadowThreshold),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.ShadowSmoothness),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.ShadowTintStrength),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.RimColor),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.RimIntensity),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.RimPower),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.SecondaryRimColor),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.SecondaryRimIntensity),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.HalftoneStrength),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.HalftoneScale),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.ScanlineStrength),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.SaturationBoost),
+            gl.GetUniformLocationString(toonProgram, MaterialShaderContract.Time));
 
         _outlineLoc = new OutlineUniforms(
-            gl.GetUniformLocationString(outlineProgram, "uViewProj"),
-            gl.GetUniformLocationString(outlineProgram, "uModel"),
-            gl.GetUniformLocationString(outlineProgram, "uUseSkinning"),
-            gl.GetUniformLocationString(outlineProgram, "uBones[0]"),
-            gl.GetUniformLocationString(outlineProgram, "uOutlineWidth"),
-            gl.GetUniformLocationString(outlineProgram, "uBaseTex"),
-            gl.GetUniformLocationString(outlineProgram, "uOutlineColor"),
-            gl.GetUniformLocationString(outlineProgram, "uAlphaMode"),
-            gl.GetUniformLocationString(outlineProgram, "uAlphaCutoff"));
+            gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.ViewProj),
+            gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.Model),
+            gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.UseSkinning),
+            gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.Bones + "[0]"),
+            gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.OutlineWidth),
+            gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.BaseTex),
+            gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.OutlineColor),
+            gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.AlphaMode),
+            gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.AlphaCutoff),
+            gl.GetUniformLocationString(outlineProgram, MaterialShaderContract.AlphaToCoverage));
+
+        _groundLoc = groundProgram != 0
+            ? new GroundShadowUniforms(
+                gl.GetUniformLocationString(groundProgram, MaterialShaderContract.ViewProj),
+                gl.GetUniformLocationString(groundProgram, MaterialShaderContract.GroundCenter),
+                gl.GetUniformLocationString(groundProgram, MaterialShaderContract.GroundHalfExtent),
+                gl.GetUniformLocationString(groundProgram, MaterialShaderContract.ShadowColor),
+                gl.GetUniformLocationString(groundProgram, MaterialShaderContract.ShadowOpacity))
+            : GroundShadowUniforms.Unavailable;
     }
 
     public static bool TryCreate(GlInterface gl, GlVersion version, out GlAvatarRenderer? renderer, out string diagnostics)
     {
         renderer = null;
         var procs = new GlProcTable(gl);
+        var missingProcs = procs.MissingRequiredProcs;
+        if (missingProcs.Count > 0)
+        {
+            diagnostics = $"OpenGL context missing required procs ({string.Join(", ", missingProcs)}; {version.Type} {version.Major}.{version.Minor}).";
+            return false;
+        }
+
         if (!procs.HasRequiredExtensions)
         {
-            diagnostics = $"OpenGL context missing required VAO/uniform procs ({version.Type} {version.Major}.{version.Minor}).";
+            diagnostics = $"OpenGL context missing required VAO procs ({version.Type} {version.Major}.{version.Minor}).";
             return false;
         }
 
@@ -140,9 +189,19 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             return false;
         }
 
+        // Optional ground shadow pass: a compile failure keeps the avatar renderer alive and is reported
+        // as a limitation instead of disabling the main NPR path.
+        var groundNote = string.Empty;
+        if (!TryCompileProgram(gl, ToonShaderSource.BuildGroundShadowVertex(isEs), ToonShaderSource.BuildGroundShadowFragment(isEs), out var groundProg, out err))
+        {
+            groundProg = 0;
+            groundNote = $" Ground shadow pass disabled: {err}";
+        }
+
         var whiteTex = CreateSolidWhiteTexture(gl);
-        renderer = new GlAvatarRenderer(procs, isEs, toonProg, outlineProg, whiteTex);
-        diagnostics = $"GPU NPR Ready ({version.Type} {version.Major}.{version.Minor}, {gl.Renderer ?? "GL"})";
+        var groundVao = gl.GenVertexArray();
+        renderer = new GlAvatarRenderer(procs, toonProg, outlineProg, groundProg, whiteTex, groundVao);
+        diagnostics = $"GPU NPR Ready ({version.Type} {version.Major}.{version.Minor}, {gl.Renderer ?? "GL"}){groundNote}";
         return true;
     }
 
@@ -153,8 +212,15 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         _uploadedDocument = document;
 
         var gl = _procs.Gl;
-        foreach (var tex in document.Textures)
-            _textures.Add(UploadEncodedTexture(tex));
+
+        var probes = new MaterialTextureProbe[document.Textures.Count];
+        for (var i = 0; i < document.Textures.Count; i++)
+        {
+            var (textureId, probe) = UploadEncodedTexture(document.Textures[i], i);
+            _textures.Add(textureId);
+            probes[i] = probe;
+        }
+        LastMaterialReport = MaterialDiagnostics.Inspect(document, probes);
 
         var defaultMat = new VrmMaterial { Name = "Default" };
 
@@ -170,9 +236,11 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             foreach (var prim in mesh.Primitives)
             {
                 if (prim.Positions.Length == 0 || prim.Indices.Length == 0) continue;
-                var mat = prim.MaterialIndex >= 0 && prim.MaterialIndex < document.Materials.Count
-                    ? document.Materials[prim.MaterialIndex]
-                    : defaultMat;
+                var materialIndex = prim.MaterialIndex >= 0 && prim.MaterialIndex < document.Materials.Count
+                    ? prim.MaterialIndex
+                    : -1;
+                var mat = materialIndex >= 0 ? document.Materials[materialIndex] : defaultMat;
+                var plan = MaterialPlan.Resolve(mat, materialIndex, probes);
 
                 var hasMorphs = prim.MorphTargets.Count > 0;
                 var dynamic = hasMorphs || tooManyBones;
@@ -213,6 +281,14 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
                 gl.VertexAttribPointer(3, 4, GlProcTable.GL_FLOAT, 0, VertexStrideBytes, (nint)(8 * sizeof(float)));
                 gl.EnableVertexAttribArray(4);
                 gl.VertexAttribPointer(4, 4, GlProcTable.GL_FLOAT, 0, VertexStrideBytes, (nint)(12 * sizeof(float)));
+                gl.EnableVertexAttribArray(MaterialShaderContract.VertexColorAttributeLocation);
+                gl.VertexAttribPointer(
+                    MaterialShaderContract.VertexColorAttributeLocation,
+                    4,
+                    GlProcTable.GL_FLOAT,
+                    0,
+                    VertexStrideBytes,
+                    (nint)(16 * sizeof(float)));
                 gl.BindVertexArray(0);
 
                 _primitives.Add(new GpuPrimitive
@@ -222,12 +298,16 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
                     SkinIndex = skinIdx,
                     Source = prim,
                     Material = mat,
+                    Plan = plan,
                     Vao = vao,
                     Vbo = vbo,
                     Ebo = ebo,
                     IndexCount = prim.Indices.Length,
                     DynamicVertexBuffer = dynamic,
                     UseCpuSkinning = tooManyBones,
+                    BaseTextureId = ResolveTextureId(plan.BaseColor),
+                    ShadeTextureId = ResolveTextureId(plan.Shade),
+                    BindSpaceCenter = ComputeCentroid(prim.Positions),
                     ScratchVertices = dynamic ? interleaved : null,
                     LastMorphWeights = hasMorphs ? new float[prim.MorphTargets.Count] : null,
                     MorphDirty = hasMorphs
@@ -262,7 +342,11 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             GlProcTable.GL_ONE_MINUS_SRC_ALPHA);
         _procs.FrontFace(GlProcTable.GL_CCW);
 
-        // Refresh dynamic vertex buffers (morph targets with dirty check, or >128-bone CPU skinning).
+        // Optional ground contact shadow; drawn before the avatar so the character covers it where it stands.
+        if (style.GroundShadowEnabled)
+            DrawGroundShadow(gl, pose, style, vp);
+
+        // Refresh dynamic vertex buffers (morph targets or >128-bone CPU skinning).
         foreach (var gpu in _primitives)
         {
             if (!gpu.DynamicVertexBuffer || gpu.ScratchVertices is null) continue;
@@ -298,28 +382,37 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             }
         }
 
+        var alphaToCoverage = style.AlphaToCoverage;
+        if (alphaToCoverage)
+        {
+            gl.Enable(GlProcTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
+        }
+
         // --- Pass 1: Inverted-hull comic ink outline (opaque & masked surfaces only) ---
         if (style.OutlineEnabled && style.OutlineWidth > 1e-5f)
         {
             gl.UseProgram(_outlineProgram);
             gl.UniformMatrix4fv(_outlineLoc.ViewProj, 1, false, &vp);
-            gl.Uniform1i(_outlineLoc.BaseTex, 0);
+            gl.Uniform1i(_outlineLoc.BaseTex, MaterialPlan.BaseColorTextureUnit);
+            gl.Uniform1i(_outlineLoc.AlphaToCoverage, alphaToCoverage ? 1 : 0);
             gl.Enable(GlProcTable.GL_CULL_FACE);
             _procs.CullFace(GlProcTable.GL_FRONT);
             gl.DepthMask(1);
 
             foreach (var gpu in _primitives)
             {
-                if (gpu.Material.AlphaMode == VrmAlphaMode.Blend || gpu.Material.OutlineWidth <= 1e-4f)
-                    continue;
+                if (!gpu.Plan.DrawsOutline) continue;
 
                 BindSkinOrModel(gl, pose, gpu, _outlineLoc.Model, _outlineLoc.UseSkinning, _outlineLoc.Bones);
                 gl.Uniform1f(_outlineLoc.OutlineWidth, style.OutlineWidth * gpu.Material.OutlineWidth);
-                var oc = Vector3.Lerp(gpu.Material.OutlineColor, style.OutlineColor, 0.7f);
+                var colors = pose.GetMaterial(gpu.Plan.MaterialIndex, gpu.Material);
+                var st = colors.TextureTransform;
+                _procs.Uniform4f(_outlineUv, st.X, st.Y, st.Z, st.W);
+                var oc = Vector3.Lerp(colors.OutlineColor, style.OutlineColor, 0.7f);
                 _procs.Uniform3f(_outlineLoc.OutlineColor, oc.X, oc.Y, oc.Z);
                 gl.Uniform1i(_outlineLoc.AlphaMode, (int)gpu.Material.AlphaMode);
                 gl.Uniform1f(_outlineLoc.AlphaCutoff, gpu.Material.AlphaCutoff);
-                BindMaterialTexture(gl, gpu.Material.BaseColorTextureIndex);
+                BindBaseTexture(gl, gpu.BaseTextureId);
 
                 gl.BindVertexArray(gpu.Vao);
                 gl.DrawElements(GlProcTable.GL_TRIANGLES, gpu.IndexCount, GlProcTable.GL_UNSIGNED_INT, IntPtr.Zero);
@@ -329,7 +422,8 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         // --- Pass 2: NPR Pop-Art / Cel-Toon Fill (opaque & masked first, alpha-blended last) ---
         gl.UseProgram(_toonProgram);
         gl.UniformMatrix4fv(_toonLoc.ViewProj, 1, false, &vp);
-        gl.Uniform1i(_toonLoc.BaseTex, 0);
+        gl.Uniform1i(_toonLoc.BaseTex, MaterialPlan.BaseColorTextureUnit);
+        gl.Uniform1i(_toonLoc.ShadeTex, MaterialPlan.ShadeTextureUnit);
         _procs.Uniform3f(_toonLoc.CameraPos, camera.Eye.X, camera.Eye.Y, camera.Eye.Z);
         var lightDir = VrmMath.SafeNormalize(style.LightDirection, new Vector3(0.4f, 0.6f, 0.7f));
         _procs.Uniform3f(_toonLoc.LightDir, lightDir.X, lightDir.Y, lightDir.Z);
@@ -344,53 +438,125 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         gl.Uniform1f(_toonLoc.SaturationBoost, style.SaturationBoost);
         gl.Uniform1f(_toonLoc.Time, runtime.ElapsedSeconds);
 
-        DrawToonBucket(gl, pose, style, blendPass: false);
-        DrawToonBucket(gl, pose, style, blendPass: true);
+        DrawToonBucket(gl, pose, style, blendPass: false, alphaToCoverage, camera.Eye);
+
+        if (alphaToCoverage)
+        {
+            gl.Disable(GlProcTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
+        }
+
+        DrawToonBucket(gl, pose, style, blendPass: true, alphaToCoverage: false, camera.Eye);
 
         // Restore clean GL state for Avalonia compositor.
         gl.DepthMask(1);
         gl.Disable(GlProcTable.GL_CULL_FACE);
         gl.Disable(GlProcTable.GL_DEPTH_TEST);
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE1);
+        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE0);
+        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
         gl.BindVertexArray(0);
         gl.UseProgram(0);
     }
 
-    private void DrawToonBucket(GlInterface gl, AvatarPose pose, ToonShaderStyle style, bool blendPass)
+    private void DrawGroundShadow(GlInterface gl, AvatarPose pose, ToonShaderStyle style, Matrix4x4 vp)
+    {
+        if (_groundProgram == 0) return;
+        var opacity = Math.Clamp(style.GroundShadowOpacity, 0f, 1f);
+        if (opacity <= 1e-4f) return;
+
+        var (min, max) = CharacterHitTester.ComputeSkeletonWorldBounds(pose);
+        var width = MathF.Max(0.12f, max.X - min.X);
+        var depth = MathF.Max(0.12f, max.Z - min.Z);
+        var center = new Vector3((min.X + max.X) * 0.5f, min.Y + 0.002f, (min.Z + max.Z) * 0.5f);
+        var halfX = width * 0.5f * 1.18f;
+        var halfZ = depth * 0.5f * 1.18f;
+
+        gl.UseProgram(_groundProgram);
+        gl.UniformMatrix4fv(_groundLoc.ViewProj, 1, false, &vp);
+        _procs.Uniform3f(_groundLoc.GroundCenter, center.X, center.Y, center.Z);
+        _procs.Uniform2f(_groundLoc.GroundHalfExtent, halfX, halfZ);
+        var shadowColor = style.GroundShadowColor;
+        _procs.Uniform3f(_groundLoc.ShadowColor, shadowColor.X, shadowColor.Y, shadowColor.Z);
+        gl.Uniform1f(_groundLoc.ShadowOpacity, opacity);
+
+        gl.Disable(GlProcTable.GL_CULL_FACE);
+        gl.Disable(GlProcTable.GL_DEPTH_TEST);
+        gl.DepthMask(0);
+        gl.BindVertexArray(_groundVao);
+        gl.DrawArrays(GlProcTable.GL_TRIANGLE_STRIP, 0, 4);
+        gl.BindVertexArray(0);
+        gl.DepthMask(1);
+        gl.Enable(GlProcTable.GL_DEPTH_TEST);
+    }
+
+    private void DrawToonBucket(GlInterface gl, AvatarPose pose, ToonShaderStyle style, bool blendPass, bool alphaToCoverage, Vector3 cameraEye)
     {
         gl.DepthMask(blendPass ? 0 : 1);
-        foreach (var gpu in _primitives)
+        gl.Uniform1i(_toonLoc.AlphaToCoverage, alphaToCoverage ? 1 : 0);
+
+        if (!blendPass)
         {
-            var isBlend = gpu.Material.AlphaMode == VrmAlphaMode.Blend;
-            if (isBlend != blendPass) continue;
-
-            if (gpu.Material.DoubleSided)
+            for (var i = 0; i < _primitives.Count; i++)
             {
-                gl.Disable(GlProcTable.GL_CULL_FACE);
+                var gpu = _primitives[i];
+                if (gpu.Plan.Pass != MaterialPass.Opaque) continue;
+                DrawToonPrimitive(gl, pose, style, gpu);
             }
-            else
-            {
-                gl.Enable(GlProcTable.GL_CULL_FACE);
-                _procs.CullFace(GlProcTable.GL_BACK);
-            }
-
-            BindSkinOrModel(gl, pose, gpu, _toonLoc.Model, _toonLoc.UseSkinning, _toonLoc.Bones);
-            var mat = gpu.Material;
-            _procs.Uniform4f(_toonLoc.BaseColor, mat.BaseColorFactor.X, mat.BaseColorFactor.Y, mat.BaseColorFactor.Z, mat.BaseColorFactor.W);
-            _procs.Uniform3f(_toonLoc.ShadeColor, mat.ShadeColorFactor.X, mat.ShadeColorFactor.Y, mat.ShadeColorFactor.Z);
-            _procs.Uniform3f(_toonLoc.EmissiveColor, mat.EmissiveFactor.X, mat.EmissiveFactor.Y, mat.EmissiveFactor.Z);
-            gl.Uniform1i(_toonLoc.AlphaMode, (int)mat.AlphaMode);
-            gl.Uniform1f(_toonLoc.AlphaCutoff, mat.AlphaCutoff);
-            gl.Uniform1i(_toonLoc.IsUnlit, mat.IsUnlit ? 1 : 0);
-
-            var rim = Vector3.Lerp(mat.RimColorFactor, style.RimColor, 0.55f);
-            _procs.Uniform3f(_toonLoc.RimColor, rim.X, rim.Y, rim.Z);
-            gl.Uniform1f(_toonLoc.RimIntensity, style.RimIntensity);
-            gl.Uniform1f(_toonLoc.RimPower, MathF.Max(0.5f, (mat.RimPower + style.RimPower) * 0.5f));
-
-            BindMaterialTexture(gl, mat.BaseColorTextureIndex);
-            gl.BindVertexArray(gpu.Vao);
-            gl.DrawElements(GlProcTable.GL_TRIANGLES, gpu.IndexCount, GlProcTable.GL_UNSIGNED_INT, IntPtr.Zero);
+            return;
         }
+
+        var count = _primitives.Count;
+        if (count == 0) return;
+        if (_drawCenters.Length < count) _drawCenters = new Vector3[count];
+        if (_drawOrder.Length < count) _drawOrder = new int[count];
+        for (var i = 0; i < count; i++)
+        {
+            var gpu = _primitives[i];
+            _drawCenters[i] = Vector3.Transform(gpu.BindSpaceCenter, pose.WorldMatrices[gpu.NodeIndex]);
+        }
+        MaterialDrawOrder.SortBackToFront(_drawCenters.AsSpan(0, count), cameraEye, _drawOrder.AsSpan(0, count));
+        for (var i = 0; i < count; i++)
+        {
+            var gpu = _primitives[_drawOrder[i]];
+            if (gpu.Plan.Pass != MaterialPass.Blend) continue;
+            DrawToonPrimitive(gl, pose, style, gpu);
+        }
+    }
+
+    private void DrawToonPrimitive(GlInterface gl, AvatarPose pose, ToonShaderStyle style, GpuPrimitive gpu)
+    {
+        if (gpu.Plan.DoubleSided)
+        {
+            gl.Disable(GlProcTable.GL_CULL_FACE);
+        }
+        else
+        {
+            gl.Enable(GlProcTable.GL_CULL_FACE);
+            _procs.CullFace(GlProcTable.GL_BACK);
+        }
+
+        BindSkinOrModel(gl, pose, gpu, _toonLoc.Model, _toonLoc.UseSkinning, _toonLoc.Bones);
+        var mat = gpu.Material;
+        var colors = pose.GetMaterial(gpu.Plan.MaterialIndex, mat);
+        var st = colors.TextureTransform;
+        _procs.Uniform4f(_toonUv, st.X, st.Y, st.Z, st.W);
+        _procs.Uniform4f(_toonLoc.BaseColor, colors.BaseColorFactor.X, colors.BaseColorFactor.Y, colors.BaseColorFactor.Z, colors.BaseColorFactor.W);
+        _procs.Uniform3f(_toonLoc.ShadeColor, colors.ShadeColorFactor.X, colors.ShadeColorFactor.Y, colors.ShadeColorFactor.Z);
+        _procs.Uniform3f(_toonLoc.EmissiveColor, colors.EmissiveFactor.X, colors.EmissiveFactor.Y, colors.EmissiveFactor.Z);
+        gl.Uniform1i(_toonLoc.AlphaMode, (int)mat.AlphaMode);
+        gl.Uniform1f(_toonLoc.AlphaCutoff, mat.AlphaCutoff);
+        gl.Uniform1i(_toonLoc.IsUnlit, mat.IsUnlit ? 1 : 0);
+        gl.Uniform1i(_toonLoc.UseShadeTexture, gpu.Plan.UsesShadeTexture ? 1 : 0);
+
+        var rim = Vector3.Lerp(colors.RimColorFactor, style.RimColor, 0.55f);
+        _procs.Uniform3f(_toonLoc.RimColor, rim.X, rim.Y, rim.Z);
+        gl.Uniform1f(_toonLoc.RimIntensity, style.RimIntensity);
+        gl.Uniform1f(_toonLoc.RimPower, MathF.Max(0.5f, (mat.RimPower + style.RimPower) * 0.5f));
+
+        BindMaterialTextures(gl, gpu.BaseTextureId, gpu.ShadeTextureId);
+        gl.BindVertexArray(gpu.Vao);
+        gl.DrawElements(GlProcTable.GL_TRIANGLES, gpu.IndexCount, GlProcTable.GL_UNSIGNED_INT, IntPtr.Zero);
     }
 
     private void BindSkinOrModel(
@@ -423,23 +589,50 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         }
     }
 
-    private void BindMaterialTexture(GlInterface gl, int textureIndex)
+    private void BindBaseTexture(GlInterface gl, int baseTextureId)
     {
         gl.ActiveTexture(GlProcTable.GL_TEXTURE0);
-        var texId = textureIndex >= 0 && textureIndex < _textures.Count && _textures[textureIndex] != 0
-            ? _textures[textureIndex]
-            : _whiteTexture;
-        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, texId);
+        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, baseTextureId);
     }
 
-    private int UploadEncodedTexture(VrmTextureImage image)
+    private void BindMaterialTextures(GlInterface gl, int baseTextureId, int shadeTextureId)
     {
-        if (image.EncodedBytes.Length == 0) return _whiteTexture;
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE0);
+        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, baseTextureId);
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE1);
+        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, shadeTextureId);
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE0);
+    }
+
+    private int ResolveTextureId(MaterialTextureSlot slot)
+    {
+        if (!slot.IsBound || slot.TextureIndex < 0 || slot.TextureIndex >= _textures.Count)
+            return _whiteTexture;
+        var id = _textures[slot.TextureIndex];
+        return id != 0 ? id : _whiteTexture;
+    }
+
+    private static Vector3 ComputeCentroid(Vector3[] positions)
+    {
+        if (positions.Length == 0) return Vector3.Zero;
+        var sum = Vector3.Zero;
+        for (var i = 0; i < positions.Length; i++) sum += positions[i];
+        return sum / positions.Length;
+    }
+
+    private (int TextureId, MaterialTextureProbe Probe) UploadEncodedTexture(VrmTextureImage image, int textureIndex)
+    {
+        var bytes = image.EncodedBytes;
+        if (bytes.Length == 0)
+            return (_whiteTexture, new MaterialTextureProbe(textureIndex, MaterialTextureIssue.EmptyPayload, 0, 0));
         try
         {
-            using var decoded = SKBitmap.Decode(image.EncodedBytes);
-            if (decoded is null || decoded.Width <= 0 || decoded.Height <= 0)
-                return _whiteTexture;
+            using var decoded = SKBitmap.Decode(bytes);
+            var width = decoded?.Width ?? 0;
+            var height = decoded?.Height ?? 0;
+            var issue = MaterialDiagnostics.ClassifyDecodedPayload(bytes.Length, width, height);
+            if (issue != MaterialTextureIssue.None || decoded is null)
+                return (_whiteTexture, new MaterialTextureProbe(textureIndex, issue, 0, 0));
 
             using var rgba = new SKBitmap(new SKImageInfo(decoded.Width, decoded.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul));
             if (!decoded.CopyTo(rgba, SKColorType.Rgba8888))
@@ -450,6 +643,10 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
 
             var gl = _procs.Gl;
             var texId = gl.GenTexture();
+            if (texId == 0)
+                return (_whiteTexture, new MaterialTextureProbe(textureIndex, MaterialTextureIssue.DecodeFailed, 0, 0));
+
+            gl.ActiveTexture(GlProcTable.GL_TEXTURE0);
             gl.BindTexture(GlProcTable.GL_TEXTURE_2D, texId);
             gl.TexImage2D(
                 GlProcTable.GL_TEXTURE_2D,
@@ -467,16 +664,17 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             gl.TexParameteri(GlProcTable.GL_TEXTURE_2D, GlProcTable.GL_TEXTURE_WRAP_T, GlProcTable.GL_REPEAT);
             _procs.GenerateMipmap(GlProcTable.GL_TEXTURE_2D);
             gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
-            return texId;
+            return (texId, new MaterialTextureProbe(textureIndex, MaterialTextureIssue.None, rgba.Width, rgba.Height));
         }
         catch
         {
-            return _whiteTexture;
+            return (_whiteTexture, new MaterialTextureProbe(textureIndex, MaterialTextureIssue.DecodeFailed, 0, 0));
         }
     }
 
     private static int CreateSolidWhiteTexture(GlInterface gl)
     {
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE0);
         var texId = gl.GenTexture();
         gl.BindTexture(GlProcTable.GL_TEXTURE_2D, texId);
         uint whitePixel = 0xFFFFFFFF;
@@ -546,6 +744,7 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
                 activeCount++;
             }
         }
+        var colors = prim.Colors;
 
         for (var i = 0; i < count; i++)
         {
@@ -599,6 +798,11 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             dst[o + 13] = jw.Y;
             dst[o + 14] = jw.Z;
             dst[o + 15] = jw.W;
+            var color = colors is not null && i < colors.Length ? colors[i] : Vector4.One;
+            dst[o + 16] = color.X;
+            dst[o + 17] = color.Y;
+            dst[o + 18] = color.Z;
+            dst[o + 19] = color.W;
         }
     }
 
@@ -660,6 +864,7 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         }
         _textures.Clear();
         _uploadedDocument = null;
+        LastMaterialReport = MaterialDiagnosticsReport.Empty;
     }
 
     public void Dispose()
@@ -668,6 +873,8 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         _disposed = true;
         ClearUploadedDocument();
         var gl = _procs.Gl;
+        if (_groundVao != 0) gl.DeleteVertexArray(_groundVao);
+        if (_groundProgram != 0) gl.DeleteProgram(_groundProgram);
         if (_whiteTexture != 0) gl.DeleteTexture(_whiteTexture);
         if (_toonProgram != 0) gl.DeleteProgram(_toonProgram);
         if (_outlineProgram != 0) gl.DeleteProgram(_outlineProgram);

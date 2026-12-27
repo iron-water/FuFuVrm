@@ -3,12 +3,38 @@ using System.Numerics;
 namespace FuFuVrm.Avalonia;
 
 /// <summary>
+/// Read-only snapshot of <see cref="StageCamera"/> used by acceptance tests and capture reports.
+/// </summary>
+public readonly record struct StageCameraSnapshot(
+    Vector3 Eye,
+    Vector3 Target,
+    Vector3 Up,
+    float FieldOfViewDegrees,
+    float NearPlane,
+    float FarPlane,
+    Vector3 HomeEye,
+    Vector3 HomeTarget,
+    float DistanceToTarget,
+    float ZoomScale,
+    float OrbitYawDegrees,
+    float OrbitPitchDegrees,
+    bool IsViewModified);
+
+/// <summary>
 /// Stage camera with OpenGL NDC projection and screen-to-world ray intersection helpers
-/// so upper layers (Fufucode installer, FuFu, etc.) can project any Avalonia UI control
+/// so a host can project any Avalonia UI control
 /// directly into 3D space for LookAt and 2-Bone IK hand targeting.
+/// Supports manual orbit/zoom around the auto-framed home view and deterministic reset.
 /// </summary>
 public sealed class StageCamera
 {
+    public const float MinOrbitPitchDegrees = -85f;
+    public const float MaxOrbitPitchDegrees = 85f;
+    public const float MinZoomDistance = 0.25f;
+    public const float MaxZoomDistance = 15f;
+
+    private const float Epsilon = 1e-5f;
+
     public Vector3 Eye { get; set; } = new(0f, 1.30f, 2.35f);
     public Vector3 Target { get; set; } = new(0f, 1.18f, 0f);
     public Vector3 Up { get; set; } = Vector3.UnitY;
@@ -16,9 +42,57 @@ public sealed class StageCamera
     public float NearPlane { get; set; } = 0.08f;
     public float FarPlane { get; set; } = 40f;
 
+    /// <summary>Eye position restored by <see cref="ResetView"/> (last auto-frame or explicit home).</summary>
+    public Vector3 HomeEye { get; private set; }
+
+    /// <summary>Target position restored by <see cref="ResetView"/> (last auto-frame or explicit home).</summary>
+    public Vector3 HomeTarget { get; private set; }
+
+    public StageCamera()
+    {
+        HomeEye = Eye;
+        HomeTarget = Target;
+    }
+
+    public float DistanceToTarget => Vector3.Distance(Eye, Target);
+    public float HomeDistance => Vector3.Distance(HomeEye, HomeTarget);
+
+    /// <summary>Current target distance divided by the home distance (1 = auto-framed zoom).</summary>
+    public float ZoomScale => HomeDistance > Epsilon ? DistanceToTarget / HomeDistance : 1f;
+
+    /// <summary>True when Eye or Target differs from the captured home view.</summary>
+    public bool IsViewModified =>
+        Vector3.DistanceSquared(Eye, HomeEye) > 1e-10f
+        || Vector3.DistanceSquared(Target, HomeTarget) > 1e-10f;
+
+    /// <summary>Horizontal orbit offset relative to the home view, in degrees.</summary>
+    public float OrbitYawDegrees
+    {
+        get
+        {
+            if (!TryGetSpherical(Eye, Target, out var yaw, out _, out _) ||
+                !TryGetSpherical(HomeEye, HomeTarget, out var homeYaw, out _, out _))
+                return 0f;
+            return NormalizeDegrees((yaw - homeYaw) * VrmMath.RadToDeg);
+        }
+    }
+
+    /// <summary>Vertical orbit offset relative to the home view, in degrees.</summary>
+    public float OrbitPitchDegrees
+    {
+        get
+        {
+            if (!TryGetSpherical(Eye, Target, out _, out var pitch, out _) ||
+                !TryGetSpherical(HomeEye, HomeTarget, out _, out var homePitch, out _))
+                return 0f;
+            return (pitch - homePitch) * VrmMath.RadToDeg;
+        }
+    }
+
     /// <summary>
     /// Automatically computes camera Eye and Target from the avatar's evaluated skeleton bounds
     /// so models of any stature frame cleanly for FullBody desktop pets, UpperBody stages, or Bust portraits.
+    /// The computed view becomes the home pose restored by <see cref="ResetView"/>.
     /// </summary>
     public void AutoFrame(AvatarPose pose, AvatarFramingMode mode, float horizontalOffset = 0f, float aspect = 1f)
     {
@@ -45,6 +119,104 @@ public sealed class StageCamera
 
         Target = new Vector3(centerX, focusY, centerZ);
         Eye = new Vector3(centerX, focusY + totalH * 0.04f, centerZ + Math.Clamp(dist, 0.75f, 8f));
+        CaptureHomeView();
+    }
+
+    /// <summary>Sets an explicit view and, by default, makes it the home pose for <see cref="ResetView"/>.</summary>
+    public bool SetView(Vector3 eye, Vector3 target, bool makeHome = true)
+    {
+        if (!IsFinite(eye) || !IsFinite(target)) return false;
+        Eye = eye;
+        Target = target;
+        if (makeHome)
+            CaptureHomeView();
+        return true;
+    }
+
+    /// <summary>Makes the current finite Eye/Target the pose restored by <see cref="ResetView"/>.</summary>
+    public void CaptureHomeView()
+    {
+        if (!IsFinite(Eye) || !IsFinite(Target)) return;
+        HomeEye = Eye;
+        HomeTarget = Target;
+    }
+
+    /// <summary>
+    /// Orbits the camera around <see cref="Target"/> by degrees. Yaw rotates around world +Y;
+    /// pitch is clamped to <see cref="MinOrbitPitchDegrees"/>..<see cref="MaxOrbitPitchDegrees"/>.
+    /// Returns true when the view changed.
+    /// </summary>
+    public bool Orbit(float deltaYawDegrees, float deltaPitchDegrees)
+    {
+        if (!float.IsFinite(deltaYawDegrees) || !float.IsFinite(deltaPitchDegrees)) return false;
+        if (MathF.Abs(deltaYawDegrees) < 1e-6f && MathF.Abs(deltaPitchDegrees) < 1e-6f) return false;
+        if (!TryGetSpherical(Eye, Target, out var yaw, out var pitch, out var distance)) return false;
+
+        var newYaw = yaw + deltaYawDegrees * VrmMath.DegToRad;
+        var minPitch = MinOrbitPitchDegrees * VrmMath.DegToRad;
+        var maxPitch = MaxOrbitPitchDegrees * VrmMath.DegToRad;
+        var newPitch = Math.Clamp(pitch + deltaPitchDegrees * VrmMath.DegToRad, minPitch, maxPitch);
+        var cosPitch = MathF.Cos(newPitch);
+        var offset = new Vector3(
+            MathF.Sin(newYaw) * cosPitch,
+            MathF.Sin(newPitch),
+            MathF.Cos(newYaw) * cosPitch) * distance;
+        var newEye = Target + offset;
+        if (!IsFinite(newEye)) return false;
+
+        var changed = Vector3.DistanceSquared(newEye, Eye) > 1e-12f;
+        Eye = newEye;
+        return changed;
+    }
+
+    /// <summary>
+    /// Scales the orbit distance by <paramref name="factor"/>. Values below 1 zoom in (closer),
+    /// above 1 zoom out. Distance is clamped to <see cref="MinZoomDistance"/>..<see cref="MaxZoomDistance"/>.
+    /// </summary>
+    public bool ZoomByFactor(float factor)
+    {
+        if (!float.IsFinite(factor) || factor <= 0f) return false;
+        if (!TryGetSpherical(Eye, Target, out _, out _, out var distance)) return false;
+
+        var newDistance = Math.Clamp(distance * factor, MinZoomDistance, MaxZoomDistance);
+        if (MathF.Abs(newDistance - distance) < 1e-6f) return false;
+
+        var direction = (Eye - Target) / distance;
+        var newEye = Target + direction * newDistance;
+        if (!IsFinite(newEye)) return false;
+        Eye = newEye;
+        return true;
+    }
+
+    /// <summary>Restores the last captured home view (auto-frame or explicit SetView).</summary>
+    public bool ResetView()
+    {
+        var changed = Vector3.DistanceSquared(Eye, HomeEye) > 1e-12f
+            || Vector3.DistanceSquared(Target, HomeTarget) > 1e-12f
+            || Vector3.DistanceSquared(Up, Vector3.UnitY) > 1e-12f;
+        Eye = HomeEye;
+        Target = HomeTarget;
+        Up = Vector3.UnitY;
+        return changed;
+    }
+
+    public StageCameraSnapshot Snapshot()
+    {
+        var distance = DistanceToTarget;
+        return new StageCameraSnapshot(
+            Eye,
+            Target,
+            Up,
+            FieldOfViewDegrees,
+            NearPlane,
+            FarPlane,
+            HomeEye,
+            HomeTarget,
+            distance,
+            ZoomScale,
+            OrbitYawDegrees,
+            OrbitPitchDegrees,
+            IsViewModified);
     }
 
     public Matrix4x4 ViewMatrix => VrmMath.CreateLookAt(Eye, Target, Up);
@@ -108,5 +280,31 @@ public sealed class StageCamera
         if (!VrmMath.TryUnprojectRay(ndcX, ndcY, vp, out var origin, out var dir))
             return false;
         return VrmMath.TryIntersectPlane(origin, dir, planePoint, planeNormal, out hitWorld);
+    }
+
+    private static bool TryGetSpherical(Vector3 eye, Vector3 target, out float yawRad, out float pitchRad, out float distance)
+    {
+        yawRad = 0f;
+        pitchRad = 0f;
+        distance = 0f;
+        if (!IsFinite(eye) || !IsFinite(target)) return false;
+        var offset = eye - target;
+        distance = offset.Length();
+        if (!float.IsFinite(distance) || distance <= Epsilon) return false;
+        yawRad = MathF.Atan2(offset.X, offset.Z);
+        pitchRad = MathF.Asin(Math.Clamp(offset.Y / distance, -1f, 1f));
+        return true;
+    }
+
+    private static bool IsFinite(Vector3 value) =>
+        float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
+
+    private static float NormalizeDegrees(float degrees)
+    {
+        if (!float.IsFinite(degrees)) return 0f;
+        var wrapped = degrees % 360f;
+        if (wrapped > 180f) wrapped -= 360f;
+        if (wrapped <= -180f) wrapped += 360f;
+        return wrapped;
     }
 }

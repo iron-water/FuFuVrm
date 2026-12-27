@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace FuFuVrm;
 
 /// <summary>
@@ -17,6 +19,7 @@ public sealed class CharacterMotionMixer
     private float _prevBaseSpeed = 1f;
     private float _crossFadeElapsed;
     private float _crossFadeDuration;
+    private BaseBlend? _blend;
 
     private VrmAnimationClip? _overlayClip;
     private float _overlayTime;
@@ -29,9 +32,14 @@ public sealed class CharacterMotionMixer
     public VrmAnimationClip? ActiveOverlayClip => _overlayClip;
     public bool IsPlayingOverlay => _overlayClip is not null;
 
-    /// <summary>Switches the looping base layer with smooth quaternion/vector crossfading.</summary>
+    /// <summary>
+    /// Crossfades the base layer. A live source keeps playing until interrupted; a new fade then
+    /// starts at the last blended local transforms, before overlay, IK, and physics. A null target
+    /// releases the base to the input pose. Durations up to 5 ms switch immediately.
+    /// </summary>
     public void CrossFadeBase(VrmAnimationClip? clip, float fadeDurationSeconds = 0.25f, bool loop = true, float speed = 1f)
     {
+        if (!float.IsFinite(fadeDurationSeconds) || !float.IsFinite(speed)) return;
         if (ReferenceEquals(clip, _baseClip))
         {
             _baseLoop = loop;
@@ -39,19 +47,28 @@ public sealed class CharacterMotionMixer
             return;
         }
 
-        if (_baseClip is not null && fadeDurationSeconds > 0.005f)
+        if (fadeDurationSeconds > 0.005f && (_baseClip is not null || _crossFadeDuration > 0f))
         {
-            _prevBaseClip = _baseClip;
-            _prevBaseLoop = _baseLoop;
-            _prevBaseTime = _baseTime;
-            _prevBaseSpeed = _baseSpeed;
+            if (_crossFadeDuration == 0f)
+            {
+                _prevBaseClip = _baseClip;
+                _prevBaseLoop = _baseLoop;
+                _prevBaseTime = _baseTime;
+                _prevBaseSpeed = _baseSpeed;
+            }
+            else if (_crossFadeElapsed > 0f)
+            {
+                // Swap buffers rather than retaining a chain of interrupted clips. Requests
+                // before the next sample keep this same source, not an unseen destination.
+                _blend!.FreezeLastSample();
+                _prevBaseClip = null;
+            }
             _crossFadeElapsed = 0f;
             _crossFadeDuration = fadeDurationSeconds;
         }
         else
         {
-            _prevBaseClip = null;
-            _crossFadeDuration = 0f;
+            EndFade();
         }
 
         _baseClip = clip;
@@ -69,6 +86,8 @@ public sealed class CharacterMotionMixer
         float weight = 1f)
     {
         ArgumentNullException.ThrowIfNull(clip);
+        if (!float.IsFinite(fadeInSeconds) || !float.IsFinite(fadeOutSeconds) ||
+            !float.IsFinite(speed) || !float.IsFinite(weight)) return;
         _overlayClip = clip;
         _overlayTime = 0f;
         _overlaySpeed = MathF.Max(0.05f, speed);
@@ -82,45 +101,61 @@ public sealed class CharacterMotionMixer
     public void Clear()
     {
         _baseClip = null;
-        _prevBaseClip = null;
         _overlayClip = null;
-        _crossFadeDuration = 0f;
+        _blend = null;
+        EndFade();
     }
 
+    private void EndFade()
+    {
+        _prevBaseClip = null;
+        _crossFadeDuration = 0f;
+        _crossFadeElapsed = 0f;
+    }
+
+    /// <summary>Apply to a fresh input pose each step. Zero seconds re-evaluates without advancing.</summary>
     public void StepAndApply(AvatarPose pose, float deltaSeconds)
     {
-        if (deltaSeconds < 0f) return;
+        ArgumentNullException.ThrowIfNull(pose);
+        if (!float.IsFinite(deltaSeconds) || deltaSeconds < 0f) return;
 
-        // 1. Evaluate base layer (with crossfade from previous base clip if transitioning).
-        if (_prevBaseClip is not null && _crossFadeDuration > 0f)
+        // 1. Evaluate the two base tracks independently against the same input. Channels absent
+        // from the destination smoothly return to the input instead of snapping one frame later.
+        if (_blend is not null && !ReferenceEquals(_blend.Document, pose.Document))
         {
-            _prevBaseTime += deltaSeconds * _prevBaseSpeed;
-            _baseTime += deltaSeconds * _baseSpeed;
-            _crossFadeElapsed += deltaSeconds;
-            var alpha = Math.Clamp(_crossFadeElapsed / _crossFadeDuration, 0f, 1f);
-            var smooth = VrmMath.SmoothStep(0f, 1f, alpha);
-
-            AnimationSampler.SampleInto(pose, _prevBaseClip, _prevBaseTime, _prevBaseLoop, blendWeight: 1f);
-            if (_baseClip is not null)
-                AnimationSampler.SampleInto(pose, _baseClip, _baseTime, _baseLoop, blendWeight: smooth);
-
-            if (alpha >= 1f)
-            {
-                _prevBaseClip = null;
-                _crossFadeDuration = 0f;
-            }
+            _blend = null;
+            if (_prevBaseClip is null) EndFade(); // A frozen node array cannot be retargeted.
         }
-        else if (_baseClip is not null)
+        if (_crossFadeDuration > 0f)
         {
-            _baseTime += deltaSeconds * _baseSpeed;
-            AnimationSampler.SampleInto(pose, _baseClip, _baseTime, _baseLoop, blendWeight: 1f);
+            var nextElapsed = _crossFadeElapsed + deltaSeconds;
+            if (!float.IsFinite(nextElapsed) || nextElapsed >= _crossFadeDuration)
+                EndFade();
+            else
+                _crossFadeElapsed = nextElapsed;
         }
+        if (_prevBaseClip is not null)
+        {
+            if (TryAdvanceTime(_prevBaseTime, deltaSeconds, _prevBaseSpeed, out var nextPrevTime))
+                _prevBaseTime = nextPrevTime;
+            _blend ??= new BaseBlend(pose.Document);
+            _blend.SampleSource(pose, _prevBaseClip, _prevBaseTime, _prevBaseLoop);
+        }
+        if (_baseClip is not null)
+        {
+            if (TryAdvanceTime(_baseTime, deltaSeconds, _baseSpeed, out var nextBaseTime))
+                _baseTime = nextBaseTime;
+            AnimationSampler.SampleInto(pose, _baseClip, _baseTime, _baseLoop);
+        }
+        if (_crossFadeDuration > 0f)
+            _blend!.Mix(pose, VrmMath.SmoothStep(0f, _crossFadeDuration, _crossFadeElapsed));
 
         // 2. Evaluate optional one-shot overlay layer.
         if (_overlayClip is not null)
         {
-            _overlayTime += deltaSeconds * _overlaySpeed;
-            var duration = MathF.Max(0.01f, _overlayClip.Duration);
+            if (TryAdvanceTime(_overlayTime, deltaSeconds, _overlaySpeed, out var nextOverlayTime))
+                _overlayTime = nextOverlayTime;
+            var duration = float.IsFinite(_overlayClip.Duration) ? MathF.Max(0.01f, _overlayClip.Duration) : 0.01f;
             if (_overlayTime >= duration)
             {
                 _overlayClip = null;
@@ -131,8 +166,125 @@ public sealed class CharacterMotionMixer
             var remaining = duration - _overlayTime;
             var fadeOut = _overlayFadeOut > 1e-4f ? Math.Clamp(remaining / _overlayFadeOut, 0f, 1f) : 1f;
             var weight = MathF.Min(fadeIn, fadeOut) * _overlayMaxWeight;
-            if (weight > 1e-4f)
+            if (float.IsFinite(weight) && weight > 1e-4f)
                 AnimationSampler.SampleInto(pose, _overlayClip, _overlayTime, loop: false, blendWeight: weight);
+        }
+    }
+
+    private static bool TryAdvanceTime(float time, float deltaSeconds, float speed, out float next)
+    {
+        next = time;
+        if (!float.IsFinite(time) || !float.IsFinite(deltaSeconds) || !float.IsFinite(speed)) return false;
+        var step = deltaSeconds * speed;
+        if (!float.IsFinite(step)) return false;
+        var candidate = time + step;
+        if (!float.IsFinite(candidate)) return false;
+        next = candidate;
+        return true;
+    }
+
+    // Two reusable local TRS buffers per mixer, allocated only during a fade. Neither buffer
+    // ever aliases the caller's pose, which later receives the overlay and runtime solvers.
+    private sealed class BaseBlend(VrmDocument document)
+    {
+        public VrmDocument Document { get; } = document;
+        private Local[] _source = new Local[document.Nodes.Count];
+        private Local[] _mixed = new Local[document.Nodes.Count];
+
+        private readonly string[] _names = document.Expressions.Keys.ToArray();
+        private float[] _sourceFace = new float[document.Expressions.Count];
+        private float[] _mixedFace = new float[document.Expressions.Count];
+        private float[][] _sourceMorph = AllocateMorphBuffers(document);
+        private float[][] _mixedMorph = AllocateMorphBuffers(document);
+
+        private static float[][] AllocateMorphBuffers(VrmDocument doc) => doc.Meshes.Select(mesh =>
+            new float[Math.Max(mesh.DefaultMorphWeights.Length,
+                mesh.Primitives.Select(p => p.MorphTargets.Count).DefaultIfEmpty().Max())]).ToArray();
+
+        public void FreezeLastSample()
+        {
+            (_source, _mixed) = (_mixed, _source);
+            (_sourceFace, _mixedFace) = (_mixedFace, _sourceFace);
+            (_sourceMorph, _mixedMorph) = (_mixedMorph, _sourceMorph);
+        }
+
+        private void ReadFace(AvatarPose pose, float[] face, float[][] morph)
+        {
+            for (int i = 0; i < face.Length; i++) face[i] = pose.GetAnimationExpressionWeight(_names[i]);
+            for (int i = 0; i < morph.Length; i++)
+            {
+                if (morph[i].Length == 0) continue;
+                Array.Clear(morph[i]);
+                Document.Meshes[i].DefaultMorphWeights.CopyTo(morph[i], 0);
+                pose.GetAnimationMorphWeights(i).CopyTo(morph[i]);
+            }
+        }
+
+        private void WriteFace(AvatarPose pose, float[] face, float[][] morph)
+        {
+            for (int i = 0; i < face.Length; i++) pose.SetAnimationExpressionWeight(_names[i], face[i]);
+            for (int i = 0; i < morph.Length; i++)
+                if (morph[i].Length != 0) pose.SetAnimationMorphWeights(i, morph[i], 1f);
+        }
+
+        public void SampleSource(AvatarPose pose, VrmAnimationClip clip, float time, bool loop)
+        {
+            // While the source is live, the previous result can double as input scratch space.
+            for (var i = 0; i < _mixed.Length; i++) _mixed[i] = Local.Read(pose, i);
+            ReadFace(pose, _mixedFace, _mixedMorph);
+            AnimationSampler.SampleInto(pose, clip, time, loop);
+            ReadFace(pose, _sourceFace, _sourceMorph);
+            WriteFace(pose, _mixedFace, _mixedMorph);
+            for (var i = 0; i < _source.Length; i++)
+            {
+                _source[i] = Local.Read(pose, i);
+                _mixed[i].Write(pose, i);
+            }
+        }
+
+        public void Mix(AvatarPose pose, float weight)
+        {
+            if (!float.IsFinite(weight)) return;
+            weight = Math.Clamp(weight, 0f, 1f);
+            ReadFace(pose, _mixedFace, _mixedMorph);
+            for (int i = 0; i < _mixedFace.Length; i++)
+                _mixedFace[i] = float.Lerp(_sourceFace[i], _mixedFace[i], weight);
+            for (int i = 0; i < _mixedMorph.Length; i++)
+                for (int j = 0; j < _mixedMorph[i].Length; j++)
+                    _mixedMorph[i][j] = float.Lerp(_sourceMorph[i][j], _mixedMorph[i][j], weight);
+            WriteFace(pose, _mixedFace, _mixedMorph);
+            for (var i = 0; i < _mixed.Length; i++)
+            {
+                var a = _source[i];
+                var b = Local.Read(pose, i);
+                var translation = a == b || weight == 0f
+                    ? a.Translation
+                    : Vector3.Lerp(a.Translation, b.Translation, weight);
+                var rotation = a == b || weight == 0f
+                    ? a.Rotation
+                    : VrmMath.SafeNormalize(Quaternion.Slerp(a.Rotation, b.Rotation, weight));
+                var scale = a == b || weight == 0f
+                    ? a.Scale
+                    : Vector3.Lerp(a.Scale, b.Scale, weight);
+                if (!VrmMath.IsFinite(translation)) translation = VrmMath.IsFinite(a.Translation) ? a.Translation : Vector3.Zero;
+                if (!VrmMath.IsRotation(rotation)) rotation = VrmMath.IsRotation(a.Rotation) ? a.Rotation : Quaternion.Identity;
+                if (!VrmMath.IsFinite(scale)) scale = VrmMath.IsFinite(a.Scale) ? a.Scale : Vector3.One;
+                _mixed[i] = new Local(translation, rotation, scale);
+                _mixed[i].Write(pose, i);
+            }
+        }
+
+        private readonly record struct Local(Vector3 Translation, Quaternion Rotation, Vector3 Scale)
+        {
+            public static Local Read(AvatarPose pose, int i) =>
+                new(pose.LocalTranslations[i], pose.LocalRotations[i], pose.LocalScales[i]);
+
+            public void Write(AvatarPose pose, int i)
+            {
+                pose.LocalTranslations[i] = Translation;
+                pose.LocalRotations[i] = Rotation;
+                pose.LocalScales[i] = Scale;
+            }
         }
     }
 }

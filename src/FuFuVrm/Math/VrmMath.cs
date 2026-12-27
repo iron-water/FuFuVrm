@@ -12,6 +12,10 @@ public static class VrmMath
     public const float DegToRad = MathF.PI / 180f;
     public const float RadToDeg = 180f / MathF.PI;
 
+    // Reject values whose squared length overflows too: IK and normalization use dot products.
+    public static bool IsFinite(Vector3 value) => float.IsFinite(value.LengthSquared());
+    public static bool IsRotation(Quaternion value) => value.LengthSquared() is > 1e-12f and < float.PositiveInfinity;
+
     public static Matrix4x4 ComposeTrs(Vector3 translation, Quaternion rotation, Vector3 scale)
     {
         var q = SafeNormalize(rotation);

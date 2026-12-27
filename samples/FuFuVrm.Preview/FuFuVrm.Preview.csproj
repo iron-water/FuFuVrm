@@ -1,13 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
-    <Description>Standalone transparent frameless preview sandbox for FuFuVrm character infrastructure (both pure desktop-pet mode and pixel-neon stage mode).</Description>
+    <TargetFramework>net11.0</TargetFramework>
+    <Description>Standalone C# viewer for local VRM characters and VRMA playback.</Description>
+    <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\FuFuVrm\FuFuVrm.csproj" />
     <ProjectReference Include="..\..\src\FuFuVrm.Avalonia\FuFuVrm.Avalonia.csproj" />
-    <ProjectReference Include="..\..\src\FuFuVrm.Stage\FuFuVrm.Stage.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="12.1.3" />

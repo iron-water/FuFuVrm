@@ -35,6 +35,20 @@ public sealed class ToonShaderStyle
     public float ScanlineStrength { get; set; } = 0.05f;
     public float SaturationBoost { get; set; } = 1.12f;
 
+    /// <summary>
+    /// Opt-in alpha-to-coverage for MASK materials. Requires a multisampled render target owned by the
+    /// view (MSAA/antialiasing is a view decision); default off preserves the legacy hard-cutoff output.
+    /// </summary>
+    public bool AlphaToCoverage { get; set; }
+
+    /// <summary>
+    /// Optional ground contact shadow pass (scene ground shadow is view-owned per the blueprint).
+    /// Default off so the legacy procedural avatar output is unchanged until a view enables it.
+    /// </summary>
+    public bool GroundShadowEnabled { get; set; }
+    public float GroundShadowOpacity { get; set; } = 0.32f;
+    public Vector3 GroundShadowColor { get; set; } = new(0.05f, 0.07f, 0.12f);
+
     public static ToonShaderStyle CreatePopArtAnime() => new();
 
     public static ToonShaderStyle CreateClassicCel() => new()

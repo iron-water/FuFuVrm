@@ -37,19 +37,21 @@ public sealed class AvatarRuntime
     public LookAtSolver LookAt { get; }
     public ArmReachState LeftArmReach { get; }
     public ArmReachState RightArmReach { get; }
+    public LocomotionController Locomotion { get; } = new();
+    internal AvatarDrive? Drive { get; set; }
 
     public VrmAnimationClip? ActiveClip { get; private set; }
     public bool LoopActiveClip { get; set; } = true;
-    public float ClipPlaybackSpeed { get; set; } = 1f;
+    public float ClipPlaybackSpeed { get; set { if (float.IsFinite(value)) field = value; } } = 1f;
 
     /// <summary>Optional ambient wind applied to SpringBone chains (hair, ribbon, tie).</summary>
-    public Vector3 AmbientWind { get; set; } = new(0.65f, 0.12f, -0.25f);
+    public Vector3 AmbientWind { get; set { if (VrmMath.IsFinite(value)) field = value; } } = new(0.65f, 0.12f, -0.25f);
 
     /// <summary>
     /// Host movement velocity (e.g., desktop pet walking or being dragged across screen).
     /// Produces opposing aerodynamic drag on SpringBone chains so hair trails naturally behind motion.
     /// </summary>
-    public Vector3 ExternalVelocity { get; set; }
+    public Vector3 ExternalVelocity { get; set { if (VrmMath.IsFinite(value)) field = value; } }
 
     /// <summary>Enables subtle sinusoidal chest breathing motion.</summary>
     public bool EnableSubtleBreathing { get; set; } = true;
@@ -58,13 +60,13 @@ public sealed class AvatarRuntime
     public bool EnableAutoBlink { get; set; } = true;
 
     /// <summary>Damping sharpness for root turnaround transitions.</summary>
-    public float TurnDampingSharpness { get; set; } = 7.5f;
+    public float TurnDampingSharpness { get; set { if (float.IsFinite(value) && value >= 0) field = value; } } = 7.5f;
 
     /// <summary>Additional root yaw in degrees relative to the avatar's forward camera orientation.</summary>
     public float TargetTurnYawDegrees
     {
         get => _targetYawOffsetRadians * VrmMath.RadToDeg;
-        set => _targetYawOffsetRadians = value * VrmMath.DegToRad;
+        set { if (float.IsFinite(value)) _targetYawOffsetRadians = value * VrmMath.DegToRad; }
     }
 
     public float CurrentTurnYawDegrees => _currentYawOffsetRadians * VrmMath.RadToDeg;
@@ -81,7 +83,11 @@ public sealed class AvatarRuntime
         _lipSync = lipSync;
     }
 
-    public void ApplySpringImpulse(Vector3 impulse) => _transientImpulse += impulse;
+    public void ApplySpringImpulse(Vector3 impulse)
+    {
+        var sum = _transientImpulse + impulse;
+        if (VrmMath.IsFinite(sum)) _transientImpulse = sum;
+    }
 
     public void PlayClip(VrmAnimationClip? clip, bool loop = true, float speed = 1f)
     {
@@ -93,6 +99,7 @@ public sealed class AvatarRuntime
 
     public void SetTurnYawDegreesImmediate(float yawDegrees)
     {
+        if (!float.IsFinite(yawDegrees)) return;
         _targetYawOffsetRadians = yawDegrees * VrmMath.DegToRad;
         _currentYawOffsetRadians = _targetYawOffsetRadians;
         Pose.RootYawRadians = Document.DefaultForwardYawRadians + _currentYawOffsetRadians;
@@ -103,7 +110,7 @@ public sealed class AvatarRuntime
 
     public void Step(float deltaSeconds)
     {
-        if (deltaSeconds <= 0f) return;
+        if (!float.IsFinite(deltaSeconds) || deltaSeconds <= 0f) return;
         var dt = Math.Clamp(deltaSeconds, 1f / 240f, 1f / 15f);
         _elapsed += dt;
 
@@ -139,6 +146,25 @@ public sealed class AvatarRuntime
             }
         }
 
+        Drive?.BeginStep(dt);
+        var walking = Locomotion.IsEnabled;
+        Locomotion.StepAndApply(Pose, dt);
+        if (walking)
+        {
+            // Transfer the final heading back to the ordinary turn controller without snapping.
+            _targetYawOffsetRadians = _currentYawOffsetRadians = Pose.RootYawRadians - Document.DefaultForwardYawRadians;
+        }
+        Drive?.ApplyRootAndGaze();
+        _lipSync?.Step(dt);
+        if (_expressions is not null)
+        {
+            _expressions.EnableAutoBlink = EnableAutoBlink;
+            _expressions.StepAndApply(Pose, dt, _lipSync);
+        }
+        else UpdateAutoBlink(dt);
+        Drive?.ApplyExpressions();
+        Pose.RefreshGazeOverride();
+
         // 4. Eye & head LookAt.
         LookAt.StepAndApply(Pose, dt);
 
@@ -154,6 +180,8 @@ public sealed class AvatarRuntime
         if (RightArmReach.CurrentWeight > 0.001f)
             TwoBoneIkSolver.SolveArm(Pose, ArmSide.Right, RightArmReach.CurrentWorldPosition, RightArmReach.CurrentWeight, RightArmReach.PoleHintWorld);
 
+        Drive?.ApplySkeleton();
+
         // 7. SpringBone Verlet physics with oscillating breeze, movement trailing drag, and decaying impulses.
         var windPulse = new Vector3(
             AmbientWind.X * (0.75f + 0.45f * MathF.Sin(_elapsed * 1.9f)),
@@ -164,19 +192,7 @@ public sealed class AvatarRuntime
         _transientImpulse *= MathF.Exp(-8.5f * dt);
         if (_transientImpulse.LengthSquared() < 1e-4f) _transientImpulse = Vector3.Zero;
 
-        // 8. Expressions, lip-sync & morph weight resolution.
-        if (_lipSync is not null)
-            _lipSync.Step(dt);
-
-        if (_expressions is not null)
-        {
-            _expressions.EnableAutoBlink = EnableAutoBlink;
-            _expressions.StepAndApply(Pose, dt, _lipSync);
-        }
-        else
-        {
-            UpdateAutoBlink(dt);
-        }
+        // 8. Resolve morph and material outputs from the combined expression channels.
         Pose.ResolveMorphWeights();
     }
 
