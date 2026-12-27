@@ -83,12 +83,20 @@ internal static class CaptureCli
         """
         FuFuVrm.Preview usage:
 
-          FuFuVrm.Preview [--vrm <file.vrm|file.glb|manifest.json>] [--vrma <clip.vrma>]
+          FuFuVrm.Preview [--vrm <file.vrm|file.glb|manifest.json>] [--vrma <clip.vrma> | --action <name>]
               Standalone viewer. Open or drop a local model and optionally a VRMA motion.
+              --action all plays the available gestures once in order, then returns to idle.
+              --action followed by a single action loops that action, e.g. --action wave or --action shakehead.
+              Names (case-insensitive): idle, wave, nod, shakehead, bow, think, cheer, shy, present,
+              shrug, stretch, listen, sit. Chinese display names also work. Availability depends on the rig.
+              Sit includes sitting down, resting and standing up. Walking is disabled during this action.
               I opens character info to set or clear the startup model. --vrm overrides it for this launch.
               T switches light/dark. The appearance menu also offers system theme. Both settings are per-user.
               Capture, drive and headless modes ignore the interactive viewer's saved settings.
-              Ctrl+O opens a file; Space pauses; 1/2/3 frame; F11 presents; Esc exits presentation.
+              Ctrl+O opens a model. Ctrl+M opens a VRMA. M opens the action panel. Left/Right switch gestures.
+              P replays the last action. L toggles once/loop. One-shots return to idle. Space pauses/resumes.
+              1/2/3 frame the subject. R resets camera and position. F11 presents. Esc exits presentation first,
+              then interrupts playback and returns to idle (or the original pose if unavailable).
               Right/middle drag orbits; wheel zooms; double-click right/middle resets the camera.
 
           FuFuVrm.Preview --drive-stdio|--drive-window [--vrm <model.vrm|manifest.json>]
@@ -96,7 +104,7 @@ internal static class CaptureCli
               --drive-stdio: caller supplies ticks; --drive-window: live view supplies ticks. EOF ends both.
 
           FuFuVrm.Preview --selftest-headless
-              Headless smoke test (temporary settings, procedural avatar, presentation pose, camera and Skia 2D).
+              Headless smoke test (temporary settings, procedural avatar, built-in actions, camera and Skia 2D).
               It does not open a window and does not prove OpenGL or real-model rendering.
 
           FuFuVrm.Preview --capture <out.png> [options]

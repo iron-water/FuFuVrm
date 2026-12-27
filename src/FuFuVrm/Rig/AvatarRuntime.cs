@@ -140,13 +140,15 @@ public sealed class AvatarRuntime
                 Pose.LocalRotations[chestIdx] = VrmMath.SafeNormalize(
                     Pose.LocalRotations[chestIdx] * Quaternion.CreateFromAxisAngle(Vector3.UnitX, breath * 0.018f));
             }
-            if (Document.TryGetHumanoidNode(HumanoidBone.Hips, out var hipsIdx))
+            // The everyday catalog anchors both feet; breathe through the chest, not the world root.
+            if (_motionMixer?.BaseAction is null && Document.TryGetHumanoidNode(HumanoidBone.Hips, out var hipsIdx))
             {
                 Pose.LocalTranslations[hipsIdx] += new Vector3(0f, breath * 0.005f, 0f);
             }
         }
 
         Drive?.BeginStep(dt);
+        if (_motionMixer?.BaseAction == CharacterAction.Sit && Locomotion.IsEngaged) Locomotion.Stop();
         var walking = Locomotion.IsEnabled;
         Locomotion.StepAndApply(Pose, dt);
         if (walking)

@@ -11,6 +11,13 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Any(a => a.Equals("--action", StringComparison.OrdinalIgnoreCase) || a.StartsWith("--action=", StringComparison.OrdinalIgnoreCase))
+            && args.Any(a => a.ToLowerInvariant() is "--drive-stdio" or "--drive-window" or "--selftest-headless" or "--capture"
+                || a.StartsWith("--capture=", StringComparison.OrdinalIgnoreCase)))
+        {
+            Console.Error.WriteLine("--action is available only in the interactive viewer.");
+            return 2;
+        }
         if (args.Contains("--drive-stdio"))
         {
             var index = Array.IndexOf(args, "--vrm");
@@ -43,25 +50,14 @@ internal static class Program
             return 0;
         }
 
-        var driveWindow = args.Contains("--drive-window", StringComparer.OrdinalIgnoreCase);
-        string? vrmPath = null, vrmaPath = null;
-        for (var i = 0; i < args.Length; i++)
+        if (ParseViewer(args) is not { } launch)
         {
-            var hasPath = i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal);
-            switch (args[i].ToLowerInvariant())
-            {
-                case "--drive-window": break;
-                case "--vrm" when vrmPath is null && hasPath: vrmPath = args[++i]; break;
-                case "--vrma" when !driveWindow && vrmaPath is null && hasPath: vrmaPath = args[++i]; break;
-                case var file when !file.StartsWith('-') && vrmPath is null && !driveWindow: vrmPath = args[i]; break;
-                default:
-                    Console.Error.WriteLine(CaptureCli.UsageText);
-                    return 2;
-            }
+            Console.Error.WriteLine(CaptureCli.UsageText);
+            return 2;
         }
         try
         {
-            return AppBuilder.Configure(() => new PreviewApp(vrmPath, vrmaPath, driveWindow))
+            return AppBuilder.Configure(() => new PreviewApp(launch.Model, launch.Motion, launch.DriveWindow, launch.Action, launch.Tour))
                 .UsePlatformDetect()
                 .LogToTrace()
                 .StartWithClassicDesktopLifetime(args);
@@ -71,6 +67,37 @@ internal static class Program
             Console.Error.WriteLine(ex.Message);
             return 3;
         }
+    }
+
+    private readonly record struct ViewerLaunch(string? Model, string? Motion, bool DriveWindow, CharacterAction? Action, bool Tour);
+
+    private static ViewerLaunch? ParseViewer(string[] args)
+    {
+        var drive = args.Contains("--drive-window", StringComparer.OrdinalIgnoreCase);
+        string? model = null, motion = null;
+        CharacterAction? action = null;
+        bool tour = false;
+        for (var i = 0; i < args.Length; i++)
+        {
+            var hasValue = i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal);
+            switch (args[i].ToLowerInvariant())
+            {
+                case "--drive-window": break;
+                case "--vrm" when model is null && hasValue: model = args[++i]; break;
+                case "--vrma" when !drive && !tour && action is null && motion is null && hasValue: motion = args[++i]; break;
+                case "--action" when !drive && !tour && action is null && motion is null && hasValue:
+                    var name = args[++i];
+                    if (name.Equals("all", StringComparison.OrdinalIgnoreCase)) { tour = true; break; }
+                    foreach (var candidate in Enum.GetValues<CharacterAction>())
+                        if (candidate.ToString().Equals(name, StringComparison.OrdinalIgnoreCase) || Showcase.Label(candidate) == name)
+                            action = candidate;
+                    if (action is null) return null;
+                    break;
+                case var file when !file.StartsWith('-') && model is null && !drive: model = args[i]; break;
+                default: return null;
+            }
+        }
+        return new ViewerLaunch(model, motion, drive, action, tour);
     }
 
     // Exercise the persisted format without reading or writing the desktop user's profile.
@@ -105,6 +132,73 @@ internal static class Program
         finally { temp.Delete(recursive: true); }
     }
 
+    private static bool CheckViewerActions(VrmDocument document)
+    {
+        if (ParseViewer(["--action", "sHaKeHeAd", "avatar.vrm"]) is not { Action: CharacterAction.ShakeHead, Model: "avatar.vrm" } ||
+            ParseViewer(["--action", "挥手"])?.Action != CharacterAction.Wave ||
+            ParseViewer(["--action", "all"]) is not { Tour: true, Action: null } ||
+            ParseViewer(["--action", "all", "--vrma", "a.vrma"]) is not null ||
+            ParseViewer(["--action", "1"]) is not null || ParseViewer(["--action"]) is not null ||
+            ParseViewer(["--action", "wave", "--vrma", "a.vrma"]) is not null ||
+            ParseViewer(["--vrma", "a.vrma", "--action", "wave"]) is not null ||
+            ParseViewer(["--drive-window", "--action", "wave"]) is not null) return false;
+
+        var prop = new CharacterController(new VrmDocument
+        {
+            Metadata = document.Metadata, Nodes = [new VrmNode()], RootNodeIndices = [0],
+            Meshes = [], Skins = [], Materials = [], Textures = [], HumanoidBones = new Dictionary<HumanoidBone, int>(),
+            Expressions = new Dictionary<string, VrmExpression>(), Colliders = [], SpringBoneChains = []
+        });
+        if (Showcase.PlayAll(prop) || Showcase.Motions(prop) is not [var only] || only != Showcase.Original ||
+            !Showcase.Start(prop, only, initial: true) || prop.Actions.Current is not null) return false;
+
+        var controller = new CharacterController(document);
+        var pose = controller.Runtime.Pose;
+        var actions = controller.Actions;
+        var choices = Showcase.Motions(controller);
+        if (!choices.Where(c => c.Action.HasValue).Select(c => c.Action!.Value).SequenceEqual(actions.Available) ||
+            !choices.Contains(Showcase.Original) || !choices.Any(c => c.Action == CharacterAction.Sit)) return false;
+        var bounds = DisplayBounds.Measure(pose);
+        var full = new StageCamera();
+        var bust = new StageCamera();
+        const float aspect = 640f / 360f;
+        bounds.Frame(full, pose, AvatarFramingMode.FullBody, aspect);
+        bounds.Frame(bust, pose, AvatarFramingMode.Bust, aspect);
+        bust.Orbit(12, 3);
+        bust.ZoomByFactor(.95f);
+        bool Visible(StageCamera camera, HumanoidBone bone) => pose.TryGetHumanoidWorldPosition(bone, out var point) &&
+            camera.TryProjectToScreen(point, 640, 360, out var xy) && xy.X is > 1 and < 639 && xy.Y is > 1 and < 359;
+
+        var wave = choices.First(c => c.Action == CharacterAction.Wave);
+        if (!Showcase.Start(controller, wave, repeat: true, initial: true) || !actions.IsLooping) return false;
+        controller.Step(1f / 60f);
+        if (actions.Progress <= 0 || !Showcase.Start(controller, wave) || actions.Progress != 0 || actions.IsLooping) return false;
+        controller.RegisterClipSlot("sample", controller.MotionMixer.ActiveBaseClip!);
+        var slot = Showcase.Motions(controller).Single(c => c.Label == "sample");
+        if (!Showcase.Start(controller, slot) || actions.Current is not null || controller.Runtime.EnableAutoBlink) return false;
+        foreach (var action in new[] { CharacterAction.Cheer, CharacterAction.Stretch, CharacterAction.Bow, CharacterAction.Sit })
+        {
+            if (action == CharacterAction.Sit) controller.Runtime.Locomotion.SetTarget(new(0, 0, .5f), 0);
+            if (!Showcase.Start(controller, choices.First(c => c.Action == action)) || controller.Runtime.Locomotion.IsEnabled) return false;
+            var frames = (int)Math.Ceiling(actions.DurationSeconds * 30) + 2;
+            for (var i = 0; i < frames; i++)
+            {
+                controller.Step(1f / 30f);
+                bounds.FollowHead(bust, pose, AvatarFramingMode.Bust, aspect);
+                if (!Visible(full, HumanoidBone.LeftHand) || !Visible(full, HumanoidBone.RightHand) || !Visible(bust, HumanoidBone.Head))
+                    return false;
+            }
+            if (actions.Current != CharacterAction.Idle || !actions.IsLooping || !controller.Runtime.EnableAutoBlink) return false;
+        }
+        if (!Showcase.PlayAll(controller) || actions.SequenceRemaining != actions.Available.Count - 1) return false;
+        pose.RootPosition = new Vector3(.2f, 0, .1f);
+        controller.SetFacingYawDegrees(15, immediate: true);
+        var time = controller.Runtime.ElapsedSeconds;
+        return Showcase.Start(controller, wave) && actions.SequenceRemaining == 0 && controller.Runtime.ElapsedSeconds == time &&
+            pose.RootPosition == new Vector3(.2f, 0, .1f) && Math.Abs(controller.Runtime.CurrentTurnYawDegrees - 15) < .001f &&
+            Math.Abs(bust.ZoomScale - .95f) < .001f && Math.Abs(bust.OrbitYawDegrees - 12) < .01f;
+    }
+
     private static int RunHeadlessSmokeTest()
     {
         if (!CheckViewerPreferences())
@@ -118,18 +212,22 @@ internal static class Program
         catch (InvalidDataException) { /* ambiguous selection must leave the last subject intact */ }
         if (Showcase.OpenError(new FileNotFoundException("private-path")).Contains("private-path")) return 4;
         var doc = ProceduralAvatarBuilder.CreateCyberIdolTestAvatar();
+        if (!CheckViewerActions(doc))
+        {
+            Console.Error.WriteLine("Viewer action selection, playback or framing failed.");
+            return 4;
+        }
         var controller = new CharacterController(doc);
-        var choices = Showcase.Motions(controller);
-        if (choices.Length < 2 || choices[0].Clip?.Channels.Count != 4 || !choices.Contains(Showcase.Original)) return 4;
-        Showcase.Start(controller, choices[0], 0);
+        var idle = Showcase.Motions(controller).First(c => c.Action == CharacterAction.Idle);
+        if (!Showcase.Start(controller, idle, initial: true) || !controller.Runtime.EnableSubtleBreathing) return 4;
         var pose = controller.Runtime.Pose;
         if (!pose.TryGetHumanoidWorldPosition(HumanoidBone.RightHand, out var low) ||
             !pose.TryGetHumanoidWorldPosition(HumanoidBone.RightUpperArm, out var shoulder) || low.Y >= shoulder.Y - .3f) return 4;
         pose.SetExpressionWeight("blink", 1);
-        Showcase.Start(controller, Showcase.Original, 0);
-        if (pose.GetExpressionWeight("blink") != 0 || controller.Runtime.ElapsedSeconds != 0) return 4;
+        Showcase.Start(controller, Showcase.Original);
+        if (controller.Actions.Current is not null || pose.GetExpressionWeight("blink") != 0 || controller.Runtime.ElapsedSeconds != 0) return 4;
         if (!pose.TryGetHumanoidWorldPosition(HumanoidBone.RightHand, out var restored) || restored.Y <= low.Y + .1f) return 4;
-        Showcase.Start(controller, choices[0], 0);
+        Showcase.Start(controller, idle);
         controller.SetFacingYawDegrees(30f);
         controller.SetBaseMood(CharacterMood.Happy);
         controller.FeedSpeechText("Hello avatar!");
@@ -177,7 +275,7 @@ internal static class Program
 
         Console.WriteLine(
             $"FuFuVrm headless smoke OK: nodes={doc.Nodes.Count}, chains={controller.Runtime.SpringBones.ChainCount}, " +
-            $"lipOpen={controller.LipSync.CurrentOpenness:F2}, visibleSamples={nonTransparentPixels}, stance=restored, framing=ok, preferences=ok");
+            $"lipOpen={controller.LipSync.CurrentOpenness:F2}, visibleSamples={nonTransparentPixels}, stance=restored, framing=ok, preferences=ok, actions=ok");
         return 0;
     }
 }

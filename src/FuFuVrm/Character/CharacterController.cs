@@ -72,6 +72,8 @@ public sealed class CharacterController : ICharacterController
     public ExpressionController Expressions { get; }
     public LipSyncController LipSync { get; }
 
+    /// <summary>Optional, rig-fitted everyday actions. No action is played or compiled on load.</summary>
+    public CharacterActionPlayer Actions => field ??= new CharacterActionPlayer(Runtime.Document, MotionMixer);
     public AvatarDrive Drive { get; }
     public CharacterAssetReport AssetReport { get; private set; } = new(null, null, false, []);
     public IReadOnlyDictionary<string, VrmAnimationClip> RegisteredSlots => _clipSlots;

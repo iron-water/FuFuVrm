@@ -20,6 +20,12 @@ if (args.Length != 0)
 
 var tests = new (string Name, Action Run)[]
 {
+    ("Actions_DailyMotionCatalog", CharacterActionTests.Catalog),
+    ("Actions_LoopReturnInterruptAndReplay", CharacterActionTests.Transitions),
+    ("Actions_RigAdaptationAndExternalTakeover", CharacterActionTests.RigAdaptation),
+    ("Actions_PlantedSitAndInterruptedStand", CharacterActionTests.PlantedInterruptions),
+    ("Actions_SequenceTimingAndCancellation", CharacterActionTests.Sequences),
+    ("Actions_Vrm0RotatedBindFrames", CharacterActionTests.RotatedBindFrames),
     ("Manifest_StrictAndReportedFallback", DriveAcceptanceTests.ManifestIdentity),
     ("Drive_NonFiniteIsolationAndRecovery", DriveAcceptanceTests.NonFiniteIsolation),
     ("Drive_MaskedReflexAndLeaseRelease", DriveAcceptanceTests.LayerArbitration),

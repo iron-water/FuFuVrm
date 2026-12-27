@@ -5,7 +5,7 @@ using Avalonia.Themes.Fluent;
 
 namespace FuFuVrm.Preview;
 
-internal sealed class PreviewApp(string? model, string? motion, bool driveWindow) : Application
+internal sealed class PreviewApp(string? model, string? motion, bool driveWindow, CharacterAction? action, bool tour) : Application
 {
     public override void Initialize()
     {
@@ -17,7 +17,7 @@ internal sealed class PreviewApp(string? model, string? motion, bool driveWindow
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            desktop.MainWindow = driveWindow ? new DriveWindow(model) : new PreviewWindow(model, motion);
+            desktop.MainWindow = driveWindow ? new DriveWindow(model) : new PreviewWindow(model, motion, action, tour);
         }
         base.OnFrameworkInitializationCompleted();
     }

@@ -2,6 +2,8 @@ using System.Numerics;
 
 namespace FuFuVrm;
 
+internal readonly record struct ActionStep(CharacterAction Action, VrmAnimationClip Clip);
+
 /// <summary>
 /// Layered skeletal animation mixer supporting smooth crossfading on a looping Base layer
 /// plus an additive/overriding One-Shot Overlay layer (for reactions, greetings, gestures).
@@ -12,6 +14,15 @@ public sealed class CharacterMotionMixer
     private bool _baseLoop = true;
     private float _baseTime;
     private float _baseSpeed = 1f;
+    private VrmAnimationClip? _actionIdle;
+    private SeatedPose? _plantDuringFade;
+    private bool _fadingActions;
+    private ActionStep[]? _sequence;
+    private int _sequenceIndex;
+    internal int SequenceRemaining => _sequence is null ? 0 : _sequence.Length - _sequenceIndex;
+    internal CharacterAction? BaseAction { get; private set; }
+    internal float BaseTime => _baseTime;
+    internal bool BaseLoop => _baseLoop;
 
     private VrmAnimationClip? _prevBaseClip;
     private bool _prevBaseLoop = true;
@@ -40,6 +51,12 @@ public sealed class CharacterMotionMixer
     public void CrossFadeBase(VrmAnimationClip? clip, float fadeDurationSeconds = 0.25f, bool loop = true, float speed = 1f)
     {
         if (!float.IsFinite(fadeDurationSeconds) || !float.IsFinite(speed)) return;
+        // Explicit base selection always takes ownership, even for the same clip.
+        BaseAction = null;
+        _sequence = null;
+        _actionIdle = null;
+        _plantDuringFade = null;
+        _fadingActions = false;
         if (ReferenceEquals(clip, _baseClip))
         {
             _baseLoop = loop;
@@ -47,6 +64,35 @@ public sealed class CharacterMotionMixer
             return;
         }
 
+        ReplaceBase(clip, fadeDurationSeconds, loop, speed);
+    }
+
+    // Own no second playback clock. A second press deliberately restarts even a cached clip.
+    internal void StartAction(CharacterAction action, VrmAnimationClip clip, VrmAnimationClip idle,
+        float fadeSeconds, float speed, bool repeat, SeatedPose? seat, ActionStep[]? steps)
+    {
+        // Never force a planted stance on authored root motion. Only correct transitions
+        // wholly between our own stationary gestures, including an interrupted stand-up.
+        var fromAction = BaseAction.HasValue && (_crossFadeDuration == 0 || _fadingActions);
+        var seated = BaseAction == CharacterAction.Sit || action == CharacterAction.Sit || _plantDuringFade is not null;
+        BaseAction = action;
+        _sequence = steps;
+        _sequenceIndex = 0;
+        _actionIdle = idle;
+        ReplaceBase(clip, fadeSeconds, repeat || action == CharacterAction.Idle, speed);
+        _fadingActions = _crossFadeDuration > 0 && fromAction;
+        _plantDuringFade = _fadingActions && seated ? seat : null;
+    }
+
+    internal void SetActionRepeat(bool repeat)
+    {
+        if (BaseAction is null or CharacterAction.Idle) return;
+        if (repeat) _sequence = null;
+        _baseLoop = repeat;
+    }
+
+    private void ReplaceBase(VrmAnimationClip? clip, float fadeDurationSeconds, bool loop, float speed)
+    {
         if (fadeDurationSeconds > 0.005f && (_baseClip is not null || _crossFadeDuration > 0f))
         {
             if (_crossFadeDuration == 0f)
@@ -101,6 +147,9 @@ public sealed class CharacterMotionMixer
     public void Clear()
     {
         _baseClip = null;
+        BaseAction = null;
+        _sequence = null;
+        _actionIdle = null;
         _overlayClip = null;
         _blend = null;
         EndFade();
@@ -109,6 +158,8 @@ public sealed class CharacterMotionMixer
     private void EndFade()
     {
         _prevBaseClip = null;
+        _fadingActions = false;
+        _plantDuringFade = null;
         _crossFadeDuration = 0f;
         _crossFadeElapsed = 0f;
     }
@@ -145,10 +196,12 @@ public sealed class CharacterMotionMixer
         {
             if (TryAdvanceTime(_baseTime, deltaSeconds, _baseSpeed, out var nextBaseTime))
                 _baseTime = nextBaseTime;
+            if (_actionIdle is not null && _baseTime >= _baseClip.Duration) AdvanceAction(_baseClip, _actionIdle);
             AnimationSampler.SampleInto(pose, _baseClip, _baseTime, _baseLoop);
         }
         if (_crossFadeDuration > 0f)
-            _blend!.Mix(pose, VrmMath.SmoothStep(0f, _crossFadeDuration, _crossFadeElapsed));
+            _blend!.Mix(pose, VrmMath.SmoothStep(0f, _crossFadeDuration, _crossFadeElapsed),
+                ReferenceEquals(_baseClip?.SourceDocument, pose.Document) ? _plantDuringFade : null);
 
         // 2. Evaluate optional one-shot overlay layer.
         if (_overlayClip is not null)
@@ -168,6 +221,35 @@ public sealed class CharacterMotionMixer
             var weight = MathF.Min(fadeIn, fadeOut) * _overlayMaxWeight;
             if (float.IsFinite(weight) && weight > 1e-4f)
                 AnimationSampler.SampleInto(pose, _overlayClip, _overlayTime, loop: false, blendWeight: weight);
+        }
+    }
+
+    // Gestures share the same starting/ending stance. Carry the excess simulation time
+    // across boundaries, even when a single large mixer step crosses multiple actions.
+    private void AdvanceAction(VrmAnimationClip current, VrmAnimationClip idle)
+    {
+        if (_baseLoop)
+        {
+            _baseTime %= current.Duration;
+            return;
+        }
+        while (_baseTime >= current.Duration)
+        {
+            _baseTime -= current.Duration;
+            if (_sequence is { } steps && ++_sequenceIndex < steps.Length)
+            {
+                var next = steps[_sequenceIndex];
+                current = _baseClip = next.Clip;
+                BaseAction = next.Action;
+                continue;
+            }
+            _sequence = null;
+            _baseTime = (float)((double)_baseTime / _baseSpeed % idle.Duration);
+            _baseClip = idle;
+            _baseSpeed = 1f;
+            _baseLoop = true;
+            BaseAction = CharacterAction.Idle;
+            return;
         }
     }
 
@@ -242,7 +324,7 @@ public sealed class CharacterMotionMixer
             }
         }
 
-        public void Mix(AvatarPose pose, float weight)
+        public void Mix(AvatarPose pose, float weight, SeatedPose? plant)
         {
             if (!float.IsFinite(weight)) return;
             weight = Math.Clamp(weight, 0f, 1f);
@@ -271,6 +353,11 @@ public sealed class CharacterMotionMixer
                 if (!VrmMath.IsFinite(scale)) scale = VrmMath.IsFinite(a.Scale) ? a.Scale : Vector3.One;
                 _mixed[i] = new Local(translation, rotation, scale);
                 _mixed[i].Write(pose, i);
+            }
+            if (plant is not null && pose.Document.TryGetHumanoidNode(HumanoidBone.Hips, out var hips))
+            {
+                plant.PlantDuringFade(pose);
+                _mixed[hips] = Local.Read(pose, hips);
             }
         }
 

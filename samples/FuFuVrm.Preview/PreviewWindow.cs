@@ -16,7 +16,7 @@ using static FuFuVrm.Preview.ShowcaseStyle;
 namespace FuFuVrm.Preview;
 
 /// <summary>Read-only desktop viewer. Composition, camera and playback policy belong to this host.</summary>
-internal sealed class PreviewWindow : Window
+internal sealed partial class PreviewWindow : Window
 {
     private readonly ShowcaseStyle _style = new();
     private ViewerPreferences _settings = ViewerPreferences.Load(ViewerPreferences.FilePath);
@@ -50,7 +50,7 @@ internal sealed class PreviewWindow : Window
     private WindowState _previousWindowState;
     private long _lastOrbit;
 
-    public PreviewWindow(string? model, string? motion)
+    public PreviewWindow(string? model, string? motion, CharacterAction? action, bool tour)
     {
         Title = "FuFuVrm 展示台";
         Width = 1060;
@@ -88,10 +88,14 @@ internal sealed class PreviewWindow : Window
 
         _play = _style.ActionButton(Icon(Pause, Brushes.White), "暂停  ·  空格", TogglePlayback, true);
         _play.CornerRadius = new CornerRadius(20);
-        _motion = _style.ActionButton(Row(5, _selection, Icon(Down, _style.Muted, 16)), "姿态与动作  ·  Ctrl+M 加载 VRMA", MotionMenu);
+        _motion = BuildMotionButton();
+        _replay = _style.ActionButton(Icon(ShowcaseStyle.Replay, _style.Ink), "重播  ·  P", Replay);
+        _repeat = _style.ActionButton(_style.Label("单次", 13), "切换循环  ·  L", ToggleRepeat);
         _rotate = _style.ActionButton(Icon(Rotate, _style.Ink), "自动环视", () => SetOrbit(!_orbit.IsEnabled));
         var home = _style.ActionButton(Icon(ShowcaseStyle.Reset, _style.Ink), "重置镜头和站位  ·  R", Reset);
-        var bar = Row(3, _play, _motion, _style.Divider());
+        var leftDivider = _style.Divider();
+        var rightDivider = _style.Divider();
+        var bar = Row(3, _play, _motion, _replay, _repeat, leftDivider);
         foreach (var (mode, label, key) in new[]
         {
             (AvatarFramingMode.FullBody, "全身", 1), (AvatarFramingMode.UpperBody, "半身", 2), (AvatarFramingMode.Bust, "特写", 3)
@@ -101,7 +105,7 @@ internal sealed class PreviewWindow : Window
             _frames.Add(mode, button);
             bar.Children.Add(button);
         }
-        bar.Children.Add(_style.Divider());
+        bar.Children.Add(rightDivider);
         bar.Children.Add(_rotate);
         bar.Children.Add(home);
         _dock.Child = bar;
@@ -115,6 +119,7 @@ internal sealed class PreviewWindow : Window
         };
         _stage.Children.Add(_backdrop);
         _stage.Children.Add(_view);
+        _stage.Children.Add(_actionPanel);
         _stage.Children.Add(_toast);
         Grid.SetRow(_stage, 1);
         Grid.SetRow(_dock, 2);
@@ -127,7 +132,8 @@ internal sealed class PreviewWindow : Window
             _lastOrbit = now;
             _view.OrbitCamera((float)(seconds * 20), 0);
         };
-        _view.AddHandler(PointerPressedEvent, (_, _) => SetOrbit(false), RoutingStrategies.Tunnel);
+        _readback.Tick += (_, _) => ReadPlayback();
+        _view.AddHandler(PointerPressedEvent, (_, _) => { SetOrbit(false); HideActions(); }, RoutingStrategies.Tunnel);
         _view.AddHandler(PointerWheelChangedEvent, (_, _) => SetOrbit(false), RoutingStrategies.Tunnel);
         _view.DiagnosticsChanged += _ => RefreshByline();
         _view.CameraChanged += _ => UpdateBackdrop();
@@ -137,12 +143,20 @@ internal sealed class PreviewWindow : Window
         };
         SizeChanged += (_, _) =>
         {
-            var compact = ClientSize.Width < 600;
+            var compact = ClientSize.Width < 660;
             _header.Margin = compact ? new(12, 10, 12, 4) : new(24, 16, 24, 4);
-            _selection.MaxWidth = compact ? 60 : 132;
+            _selection.Width = compact ? 54 : 88;
+            _motion.Padding = compact ? new(3, 0) : new(10, 0);
+            leftDivider.IsVisible = rightDivider.IsVisible = !compact;
+            bar.Spacing = compact ? 1 : 3;
+            foreach (var button in new[] { _replay, _repeat, _rotate, home })
+            {
+                button.MinWidth = compact ? 32 : 38;
+                button.Padding = compact ? new(3, 0) : new(8, 0);
+            }
             _open.Padding = compact ? new(9, 0) : new(15, 0);
             tools.Spacing = compact ? 1 : 5;
-            foreach (var b in _frames.Values) b.Padding = compact ? new(7, 0) : new(14, 0);
+            foreach (var b in _frames.Values) b.Padding = compact ? new(4, 0) : new(14, 0);
         };
         AddHandler(KeyDownEvent, Keys, RoutingStrategies.Tunnel);
         KeyUp += (_, e) => { if (e.Key is Key.W or Key.A or Key.S or Key.D) _view.Runtime.Locomotion.Stop(); };
@@ -160,23 +174,24 @@ internal sealed class PreviewWindow : Window
             if (!_busy && e.DataTransfer.TryGetFiles() is { } files)
                 await OpenFilesAsync(files.Select(item => item.TryGetLocalPath() ?? "").ToArray());
         });
-        Closed += (_, _) => { _closed = true; _hideToast.Stop(); _orbit.Stop(); };
+        Closed += (_, _) => { _closed = true; _hideToast.Stop(); _orbit.Stop(); _readback.Stop(); };
         // Keep the demo out of the first rendered frame when a local default is available.
         var startup = model ?? _settings.DefaultAvatar;
         _view.IsVisible = startup is null;
         Opened += async (_, _) =>
         {
-            if (startup is null) Present(null);
+            if (startup is null) Present(null, action);
             else _name.Text = "正在打开角色…";
             if (startup is not null || motion is not null)
-                await OpenFilesAsync(new[] { startup, motion }.OfType<string>().ToArray());
-            if (_closed || startup is null) return;
+                await OpenFilesAsync(new[] { startup, motion }.OfType<string>().ToArray(), action);
+            if (_closed) return;
             if (_choices.Length == 0)
             {
-                Present(null);
+                Present(null, action);
                 if (model is null) Notify("默认角色或动作无法打开，暂用内置示例。可在角色信息中更换默认角色。", true);
             }
             _view.IsVisible = true;
+            if (tour) PlayAll();
         };
     }
 
@@ -197,9 +212,10 @@ internal sealed class PreviewWindow : Window
         catch (Exception) { if (!_closed) Notify("无法使用文件选择器，请将本地文件拖入窗口。", true); }
     }
 
-    private async Task OpenFilesAsync(string[] paths)
+    private async Task OpenFilesAsync(string[] paths, CharacterAction? action = null)
     {
         if (_busy || _closed) return;
+        HideActions();
         _busy = true;
         _open.IsEnabled = _motion.IsEnabled = false;
         try
@@ -219,7 +235,7 @@ internal sealed class PreviewWindow : Window
             if (character is not null)
             {
                 _view.LoadController(character, report);
-                Present(clip);
+                Present(clip, action);
             }
             else if (clip is not null) Play(_external = clip);
         }
@@ -234,7 +250,7 @@ internal sealed class PreviewWindow : Window
         }
     }
 
-    private void Present(Motion? clip)
+    private void Present(Motion? clip, CharacterAction? action)
     {
         var doc = _view.Runtime.Document;
         _name.Text = _view.IsPlaceholderAvatar ? "内置示例" : string.IsNullOrWhiteSpace(doc.Metadata.Title)
@@ -244,7 +260,17 @@ internal sealed class PreviewWindow : Window
         _external = clip;
         _framing = AvatarFramingMode.FullBody;
         _homeYaw = _view.Runtime.CurrentTurnYawDegrees;
-        Play(clip ?? _choices[0]);
+        SetOrbit(false);
+        _replayEntry = null;
+        // A manifest may change root yaw after the pose's initial world matrices were built.
+        _view.Runtime.Pose.EvaluateWorldMatrices();
+        _subject = DisplayBounds.Measure(_view.Runtime.Pose);
+        var selected = action is null ? null : _choices.FirstOrDefault(entry => entry.Action == action);
+        _loop = selected is not null;
+        Play(clip ?? selected ?? DefaultMotion, initial: true);
+        Frame(_framing);
+        if (action is { } requested && selected is null)
+            Notify($"此角色不支持「{Showcase.Label(requested)}」，已显示{_current.Label}。", true);
         RefreshByline();
     }
 
@@ -261,45 +287,11 @@ internal sealed class PreviewWindow : Window
         _byline.Text = _view.IsUsing2DFallback ? "2D 回退   ·   " + line : line;
     }
 
-    private void MotionMenu()
-    {
-        var menu = new MenuFlyout { Placement = PlacementMode.Top };
-        void Add(Motion entry)
-        {
-            var item = new MenuItem
-            {
-                Header = entry.Label, MaxWidth = 320, IsChecked = ReferenceEquals(_current, entry),
-                ToggleType = MenuItemToggleType.Radio
-            };
-            item.Click += (_, _) => Play(entry);
-            menu.Items.Add(item);
-        }
-        foreach (var choice in _choices) Add(choice);
-        if (_external is not null) Add(_external);
-        menu.Items.Add(new Separator());
-        var load = new MenuItem { Header = "打开动作文件…", InputGesture = new KeyGesture(Key.M, KeyModifiers.Control) };
-        load.Click += (_, _) => PickFile(true);
-        menu.Items.Add(load);
-        menu.ShowAt(_motion);
-    }
-
-    private void Play(Motion entry)
-    {
-        SetOrbit(false);
-        _current = entry;
-        _selection.Text = entry.Label;
-        var controller = _view.Controller;
-        Showcase.Start(controller, entry, _homeYaw);
-        _playing = entry != Showcase.Original;
-        SyncPlayback();
-        _subject = DisplayBounds.Measure(controller.Runtime.Pose);
-        Frame(_framing);
-    }
-
     private void SyncPlayback()
     {
         var visible = WindowState != WindowState.Minimized;
         _view.AutoSimulationStepping = _playing && visible;
+        UpdateReadback();
         _play.Content = Icon(_playing ? Pause : ShowcaseStyle.Play, Brushes.White);
         Hint(_play, _playing ? "暂停  ·  空格" : "播放  ·  空格");
         if (!visible) SetOrbit(false);
@@ -309,6 +301,7 @@ internal sealed class PreviewWindow : Window
     {
         _playing = !_playing;
         if (!_playing) _view.Runtime.Locomotion.Stop();
+        ReadPlayback();
         SyncPlayback();
     }
 
@@ -317,8 +310,9 @@ internal sealed class PreviewWindow : Window
         _framing = mode;
         // In close-ups let the image bleed behind the floating dock, not end at a hard crop above it.
         Grid.SetRowSpan(_stage, mode == AvatarFramingMode.FullBody ? 1 : 2);
-        var bounds = _view.Bounds;
-        _subject.Frame(_view.Camera, _view.Runtime.Pose, mode, bounds.Height > 1 ? (float)(bounds.Width / bounds.Height) : 1f);
+        _actionPanel.Margin = new(12, 6, 12, mode == AvatarFramingMode.FullBody ? 6 : 82);
+        _subject.Frame(_view.Camera, _view.Runtime.Pose, mode, Aspect);
+        UpdateReadback();
         UpdateBackdrop();
         foreach (var (preset, button) in _frames)
         {
@@ -352,6 +346,7 @@ internal sealed class PreviewWindow : Window
 
     private void TogglePresentation()
     {
+        HideActions();
         if (!_presenting) _previousWindowState = WindowState;
         _presenting = !_presenting;
         _header.IsVisible = _dock.IsVisible = !_presenting;
@@ -360,7 +355,7 @@ internal sealed class PreviewWindow : Window
         else _toast.IsVisible = false;
     }
 
-    private void ApplyPalette() => _style.Apply(this, _dock, _backdrop, ActualThemeVariant == ThemeVariant.Dark);
+    private void ApplyPalette() => _style.Apply(this, _dock, _actionPanel, _backdrop, ActualThemeVariant == ThemeVariant.Dark);
 
     private static string ThemeTitle(ViewerTheme theme) => theme switch
     {
@@ -419,7 +414,11 @@ internal sealed class PreviewWindow : Window
         }
         details.Children.Add(_style.Label($"{doc.HumanoidBones.Count} 人形骨   ·   {triangles:N0} 三角面   ·   {doc.Expressions.Count} 表情", 13));
         details.Children.Add(_style.Label($"{doc.Materials.Count} 材质   ·   {doc.Textures.Count} 纹理   ·   {backend.BackendKind}", 13));
-        var flyout = new Flyout { Content = details, Placement = PlacementMode.BottomEdgeAlignedRight };
+        var flyout = new Flyout
+        {
+            Content = new ScrollViewer { Content = details, MaxHeight = Math.Max(180, ClientSize.Height - 110) },
+            Placement = PlacementMode.BottomEdgeAlignedRight
+        };
         var current = _view.IsPlaceholderAvatar ? null : _view.LoadedAssetReport.RequestedPath;
         var canPin = ViewerPreferences.IsLocalModel(current) && !string.Equals(current, _settings.DefaultAvatar,
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
@@ -442,6 +441,8 @@ internal sealed class PreviewWindow : Window
         }
         details.Children.Add(new Separator());
         details.Children.Add(_style.Label("右键 / 中键拖动旋转，滚轮缩放", 13));
+        details.Children.Add(_style.Label("M 动作面板    ← / → 切换    P 重播", 13));
+        details.Children.Add(_style.Label("L 单次或循环    Esc 退出全屏或回待机", 13));
         details.Children.Add(_style.Label("空格 播放或暂停     1 / 2 / 3 取景", 13));
         details.Children.Add(_style.Label("W / S 前后走    A / D 转向    R 复位", 13));
         details.Children.Add(_style.Label("Ctrl+M 打开 VRMA     F11 全屏展示", 13));
@@ -466,20 +467,26 @@ internal sealed class PreviewWindow : Window
             case Key.F11: TogglePresentation(); break;
             case Key.T: SetTheme(ActualThemeVariant == ThemeVariant.Dark ? ViewerTheme.Light : ViewerTheme.Dark); break;
             case Key.Space: TogglePlayback(); break;
+            case Key.M when !_presenting: ToggleActions(); break;
+            case Key.Left: Cycle(-1); break;
+            case Key.Right: Cycle(1); break;
+            case Key.P: Replay(); break;
+            case Key.L: ToggleRepeat(); break;
             case Key.D1: Frame(AvatarFramingMode.FullBody); break;
             case Key.D2: Frame(AvatarFramingMode.UpperBody); break;
             case Key.D3: Frame(AvatarFramingMode.Bust); break;
             case Key.R: Reset(); break;
             case Key.I when !_presenting: Details(); break;
+            case Key.W or Key.S or Key.A or Key.D when _view.Controller.Actions.Current == CharacterAction.Sit: break;
             case Key.W when _playing: gait.SetTarget(new(0, 0, .5f), yaw); break;
             case Key.S when _playing: gait.SetTarget(new(0, 0, -.5f), yaw); break;
             case Key.A when _playing: gait.SetTarget(Vector3.Zero, yaw - 45); break;
             case Key.D when _playing: gait.SetTarget(Vector3.Zero, yaw + 45); break;
             case Key.Escape when _presenting: TogglePresentation(); break;
             case Key.Escape:
-                SetOrbit(false);
+                gait.Stop();
                 _view.Controller.StopSpeech();
-                Play(_choices[0]);
+                Play(DefaultMotion);
                 break;
             default: return;
         }

@@ -20,7 +20,7 @@ internal sealed class ShowcaseStyle
     private readonly SolidColorBrush _pressed = new();
     private readonly SolidColorBrush _primary = new();
 
-    internal void Apply(Window window, Border dock, StudioBackdrop studio, bool dark)
+    internal void Apply(Window window, Border dock, Border actions, StudioBackdrop studio, bool dark)
     {
         Color Tone(string day, string night) => Color.Parse(dark ? night : day);
         Ink.Color = Tone("#21243A", "#F1F3FF");
@@ -32,9 +32,9 @@ internal sealed class ShowcaseStyle
         _hover.Color = Tone("#E6E9F4", "#343D59");
         _pressed.Color = Tone("#DADDEE", "#454E6E");
         _primary.Color = Tone("#5346CD", "#6655D4");
-        dock.Background = new SolidColorBrush(Tone("#F7FFFFFF", "#FA1C2236"));
-        dock.BorderBrush = new SolidColorBrush(Tone("#FFFFFF", "#414966"));
-        dock.BoxShadow = BoxShadows.Parse(dark ? "0 7 24 0 #50030813" : "0 5 20 0 #1925325C");
+        dock.Background = actions.Background = new SolidColorBrush(Tone("#F7FFFFFF", "#FA1C2236"));
+        dock.BorderBrush = actions.BorderBrush = new SolidColorBrush(Tone("#FFFFFF", "#414966"));
+        dock.BoxShadow = actions.BoxShadow = BoxShadows.Parse(dark ? "0 7 24 0 #50030813" : "0 5 20 0 #1925325C");
         window.Background = new LinearGradientBrush
         {
             StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
@@ -51,7 +51,9 @@ internal sealed class ShowcaseStyle
     internal const string Expand = "M3 9V4H8 M16 4H21V9 M21 15V20H16 M8 20H3V15";
     internal const string Rotate = "M6 9C2 10 1 12 2 14C4 18 15 19 20 16C24 13 22 10 17 9 M7 5L10 8L7 11 M12 13V5 M12 20V17";
     internal const string Reset = "M4 10A8.4 8.4 0 1 1 5 16 M4 4V10H10";
-    internal const string Down = "M6 9L12 15L18 9";
+    internal const string Up = "M6 15L12 9L18 15";
+    internal const string Replay = "M4 10A8.5 8.5 0 1 1 4 16 M4 4V10H10 M11 9L15 12L11 15Z";
+    internal const string ClosePanel = "M6 6L18 18 M18 6L6 18";
     internal const string Play = "M6 3.5V20.5L20 12Z";
     internal const string Pause = "M6 4H10V20H6Z M14 4H18V20H14Z";
 

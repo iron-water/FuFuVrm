@@ -9,16 +9,36 @@ The `FuFuVrm.Preview` desktop sample is a read-only viewer with a C#-built Avalo
 ```sh
 dotnet run --project samples/FuFuVrm.Preview -c Release
 dotnet run --project samples/FuFuVrm.Preview -c Release -- --vrm avatar.vrm --vrma motion.vrma
+dotnet run --project samples/FuFuVrm.Preview -c Release -- --vrm avatar.vrm --action all
 ```
 
 - Open a local VRM, GLB or character manifest (JSON) with **Ctrl+O**, or drop one into the window. Drop a VRMA alongside a character or use **Ctrl+M** to play it on the current model. The motion menu also lists embedded clips and manifest slots.
 - Press **I** for character info and set the current local file as your startup character. Open the same panel on the default character to restore the built-in example. An explicit `--vrm` overrides the default for that launch only. If the saved file is unavailable, the viewer shows a notice and the labeled example.
 - Choose **System**, **Light** or **Dark** in the top-right appearance menu, or press **T** to switch between light and dark. This changes the viewer, not the character's materials, pose or playback.
-- Compatible rigs start with relaxed arms. Select the original pose to see the unposed model. A failed import keeps the previous character.
+- **M** opens the action panel. Choose a gesture or play all available gestures once. **← / →** switch, **P** replays the last selection, **L** loops the current gesture. `--action wave` starts in a loop; `--action all` plays a sequence and returns to idle. Use `--action` or `--vrma`, not both.
+- Compatible rigs start in a relaxed idle. Select the original pose to see the unposed model. A failed import keeps the previous character.
 - **Space** pauses playback; **1 / 2 / 3** switch between full body, upper body and portrait. Right/middle drag orbits, the wheel zooms, and double-clicking the right/middle button restores the view. **R** resets stance location and camera. **F11** presents full screen without controls; **Esc** returns to the window.
-- **W / S** move, **A / D** turn during playback. In the window, **Esc** stops motion and returns to the display pose. No external character files are bundled.
+- **W / S** move, **A / D** turn during playback, except while sitting. **Esc** closes the panel or exits full screen first, then interrupts playback and returns to idle. No external character files are bundled.
 
 The viewer remembers the theme and the startup file's absolute path in the user's local app data (`FuFuVrm/Preview/settings.json`). It does not copy or edit the file. A new profile follows the system theme and shows the built-in example. Capture, drive and headless modes ignore this profile.
+
+### Everyday motion in C#
+
+`CharacterController.Actions` works without the viewer, an extra motion file, or a model service. It offers `Idle`, `Wave`, `Nod`, `ShakeHead`, `Bow`, `Think`, `Cheer`, `Shy`, `Present`, `Shrug`, `Stretch`, `Listen`, and `Sit`. Query `Available` for the current skeleton. `Sit` bends, holds, then stands; it doesn't create a chair or solve contact with scene furniture.
+
+```csharp
+using FuFuVrm;
+
+var actor = new CharacterController(VrmLoader.LoadFromFile("avatar.vrm"));
+var actions = actor.Actions;
+if (!actions.TryPlaySequence([CharacterAction.Wave, CharacterAction.Nod, CharacterAction.Bow]))
+    actions.TryPlay(CharacterAction.Idle);
+
+// For a manually driven actor only. An auto-stepping view already owns this clock.
+for (int i = 0; i < 600; i++) actor.Step(1f / 60);
+```
+
+`TryPlay` starts or replays one gesture. Use `repeat: true` or `SetRepeat(true)` for a loop. `TryPlaySequence` accepts 1–64 non-idle entries, checks the whole list before replacing playback, and returns to idle after the last gesture. A new gesture, enabling repeat, or replacing the base clip cancels the queue. Invalid requests leave playback untouched. `Current`, `Progress` and `SequenceRemaining` reflect simulation time. Speed is a multiplier from 0.1 to 4. Make calls on the simulation thread. These clips are fitted to the loaded skeleton and are not portable VRMA assets.
 
 ## Layered Architecture (Zero Cross-Host Coupling)
 

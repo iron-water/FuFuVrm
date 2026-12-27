@@ -4,11 +4,29 @@ using FuFuVrm.Avalonia;
 namespace FuFuVrm.Preview;
 
 /// <summary>Viewer-only choices. None of these are added to a character's authored slots or saved.</summary>
-internal sealed record Motion(string Label, VrmAnimationClip? Clip, bool Idle = false);
+internal sealed record Motion(string Label, VrmAnimationClip? Clip = null, CharacterAction? Action = null);
 
 internal static class Showcase
 {
-    internal static readonly Motion Original = new("原始姿态", null);
+    internal static readonly Motion Original = new("原始姿态");
+
+    internal static string Label(CharacterAction action) => action switch
+    {
+        CharacterAction.Idle => "自然待机",
+        CharacterAction.Wave => "挥手",
+        CharacterAction.Nod => "点头",
+        CharacterAction.ShakeHead => "摇头",
+        CharacterAction.Bow => "鞠躬",
+        CharacterAction.Think => "思考",
+        CharacterAction.Cheer => "欢呼",
+        CharacterAction.Shy => "害羞",
+        CharacterAction.Present => "介绍",
+        CharacterAction.Shrug => "耸肩",
+        CharacterAction.Stretch => "伸懒腰",
+        CharacterAction.Listen => "倾听",
+        CharacterAction.Sit => "坐下",
+        _ => action.ToString()
+    };
 
     internal static (string? Model, string? Motion) SelectFiles(IEnumerable<string> paths)
     {
@@ -63,69 +81,59 @@ internal static class Showcase
 
     internal static Motion[] Motions(CharacterController character)
     {
-        var choices = new List<Motion>();
-        if (RelaxedPose(character.Runtime.Document) is { } pose) choices.Add(new("自然站姿", pose, Idle: true));
+        var choices = character.Actions.Available.Select(action => new Motion(Label(action), Action: action)).ToList();
         choices.Add(Original);
         foreach (var (name, clip) in character.RegisteredSlots)
             if (clip.Channels.Count > 0) choices.Add(new(name, clip));
         return choices.ToArray();
     }
 
-    internal static void Start(CharacterController character, Motion motion, float yaw)
+    internal static bool PlayAll(CharacterController character)
     {
-        var runtime = character.Runtime;
-        var pose = runtime.Pose;
-        runtime.Locomotion.Reset();
-        pose.RootPosition = Vector3.Zero;
-        character.SetFacingYawDegrees(yaw, immediate: true);
-        // A recorded animation owns the face and torso. Clear the previous output and sample
-        // frame zero without advancing a second clock or freezing an old blink on the rest pose.
-        runtime.EnableAutoBlink = motion.Idle;
-        runtime.EnableSubtleBreathing = motion.Idle;
-        character.MotionMixer.Clear();
-        character.MotionMixer.CrossFadeBase(motion.Clip, 0);
-        pose.ClearExpressions();
-        pose.ResetToRestPose();
-        character.MotionMixer.StepAndApply(pose, 0);
-        pose.ResolveMorphWeights();
-        runtime.SpringBones.Initialize(pose);
+        var actions = character.Actions.Available.Where(action => action != CharacterAction.Idle).ToArray();
+        if (!character.Actions.TryPlaySequence(actions)) return false;
+        character.Runtime.Locomotion.Stop();
+        character.Runtime.EnableAutoBlink = character.Runtime.EnableSubtleBreathing = true;
+        return true;
     }
 
-    // Point each upper arm down in the default front-facing pose. Work in the parent frame, not
-    // around a hard-coded local axis: exporters can roll bones and VRM 0/1 face opposite ways.
-    private static VrmAnimationClip? RelaxedPose(VrmDocument document)
+    internal static bool Start(CharacterController character, Motion motion, bool repeat = false, bool initial = false)
     {
-        var pose = new AvatarPose(document);
-        var channels = new List<VrmAnimationChannel>(4);
-        void Lower(HumanoidBone joint, HumanoidBone end, float side, float forward)
+        var runtime = character.Runtime;
+        var mixer = character.MotionMixer;
+        if (motion.Action is { } action)
         {
-            if (!document.TryGetHumanoidNode(joint, out var index) || !pose.TryGetHumanoidWorldPosition(end, out var tip)) return;
-            var parent = document.Nodes[index].ParentIndex;
-            if (!Matrix4x4.Invert(parent < 0 ? pose.RootTransform : pose.WorldMatrices[parent], out var inv)) return;
-            var axis = tip - pose.GetNodeWorldPosition(index);
-            if (axis.LengthSquared() < 1e-8f) return;
-            var oldAxis = Vector3.TransformNormal(axis, inv);
-            var newAxis = Vector3.TransformNormal(new Vector3(side, -1f, forward), inv);
-            var q = VrmMath.SafeNormalize(VrmMath.FromToRotation(oldAxis, newAxis) * pose.LocalRotations[index]);
-            channels.Add(new VrmAnimationChannel
-            {
-                TargetNodeIndex = index, Path = VrmAnimationPath.Rotation, ComponentStride = 4,
-                InputTimes = [0], OutputValues = [q.X, q.Y, q.Z, q.W]
-            });
-            pose.LocalRotations[index] = q;
-            pose.EvaluateWorldMatrices();
+            if (!character.Actions.TryPlay(action, initial ? 0 : .28f, repeat: repeat)) return false;
+            // Cancel any pending input now; let an existing stride settle rather than snapping the legs.
+            if (action == CharacterAction.Sit) runtime.Locomotion.Stop();
         }
-        Lower(HumanoidBone.LeftUpperArm, HumanoidBone.LeftLowerArm, .30f, -.08f);
-        Lower(HumanoidBone.RightUpperArm, HumanoidBone.RightLowerArm, -.30f, -.08f);
-        Lower(HumanoidBone.LeftLowerArm, HumanoidBone.LeftHand, .17f, .32f);
-        Lower(HumanoidBone.RightLowerArm, HumanoidBone.RightHand, -.17f, .32f);
-        return channels.Count == 4 ? new VrmAnimationClip { Name = "Display stance", Channels = channels } : null;
+        else
+        {
+            if (motion == Original || ReferenceEquals(mixer.ActiveBaseClip, motion.Clip)) mixer.Clear();
+            if (motion.Clip is not null) mixer.CrossFadeBase(motion.Clip, initial ? 0 : .28f);
+            else runtime.Locomotion.Stop();
+        }
+        runtime.EnableAutoBlink = runtime.EnableSubtleBreathing = motion.Action.HasValue;
+
+        // Only the first image and the paused rest pose need an immediate sample. All live
+        // transitions (including interruptions) continue on the viewport's single clock.
+        if (initial || motion == Original)
+        {
+            var pose = runtime.Pose;
+            pose.ClearExpressions();
+            pose.ResetToRestPose();
+            mixer.StepAndApply(pose, 0);
+            pose.EvaluateWorldMatrices();
+            pose.ResolveMorphWeights();
+            if (initial) runtime.SpringBones.Initialize(pose);
+        }
+        return true;
     }
 }
 
-/// <summary>Measure the visible character at a change of subject or pose, never on each frame.
-/// Shoes, hats, hair and non-humanoid GLBs do not have reliable skeleton bounds.</summary>
-internal readonly record struct DisplayBounds(Vector3 Min, Vector3 Max)
+/// <summary>Measure the subject once at load, before playing any animation. The head and
+/// arm reach then provide inexpensive framing anchors for the entire session.</summary>
+internal readonly record struct DisplayBounds(Vector3 Min, Vector3 Max, Vector3? RestHead, float ReachTop)
 {
     internal static DisplayBounds Measure(AvatarPose pose)
     {
@@ -167,7 +175,19 @@ internal readonly record struct DisplayBounds(Vector3 Min, Vector3 Max)
             }
         }
         if (max.Y - min.Y < .001f) (min, max) = CharacterHitTester.ComputeSkeletonWorldBounds(pose);
-        return new(min, max);
+        // Include both arm segments plus space for fingers even on rigs without finger bones.
+        var top = max.Y;
+        void IncludeReach(HumanoidBone upper, HumanoidBone lower, HumanoidBone hand)
+        {
+            if (!pose.TryGetHumanoidWorldPosition(upper, out var shoulder) ||
+                !pose.TryGetHumanoidWorldPosition(lower, out var elbow) ||
+                !pose.TryGetHumanoidWorldPosition(hand, out var wrist)) return;
+            var y = shoulder.Y + Vector3.Distance(shoulder, elbow) + Vector3.Distance(elbow, wrist) + .09f * (max.Y - min.Y);
+            if (float.IsFinite(y)) top = Math.Max(top, y);
+        }
+        IncludeReach(HumanoidBone.LeftUpperArm, HumanoidBone.LeftLowerArm, HumanoidBone.LeftHand);
+        IncludeReach(HumanoidBone.RightUpperArm, HumanoidBone.RightLowerArm, HumanoidBone.RightHand);
+        return new(min, max, pose.TryGetHumanoidWorldPosition(HumanoidBone.Head, out var head) ? head : null, top);
     }
 
     internal void Frame(StageCamera camera, AvatarPose pose, AvatarFramingMode framing, float aspect)
@@ -175,21 +195,43 @@ internal readonly record struct DisplayBounds(Vector3 Min, Vector3 Max)
         aspect = Math.Max(.1f, aspect);
         var size = Max - Min;
         var target = (Min + Max) * .5f;
-        var span = 1.18f * Math.Max(size.Y, size.X / aspect);
+        target.Y = (Min.Y + ReachTop) * .5f;
+        var span = 1.12f * Math.Max(ReachTop - Min.Y, size.X / aspect);
         var depth = MathF.Max(0f, size.Z * .30f);
         if (framing != AvatarFramingMode.FullBody)
         {
-            // Keep the crown in view. Use the head's depth rather than centring on long hair.
-            if (pose.TryGetHumanoidWorldPosition(HumanoidBone.Head, out var head))
-            {
-                target.X = head.X;
-                target.Z = head.Z;
-            }
-            span = Math.Max(.325f / aspect, framing == AvatarFramingMode.Bust ? .345f : .62f) * size.Y;
-            target.Y = Max.Y - span * .405f;
+            span = PortraitSpan(framing, aspect);
+            target = PortraitTarget(pose, span);
             depth = 0;
         }
         var distance = span * .5f / MathF.Tan(camera.FieldOfViewDegrees * VrmMath.DegToRad * .5f) + depth;
         camera.SetView(target + new Vector3(0, size.Y * .016f, Math.Clamp(distance, .25f, 15)), target);
+    }
+
+    private float PortraitSpan(AvatarFramingMode mode, float aspect) =>
+        Math.Max(.325f / aspect, mode == AvatarFramingMode.Bust ? .345f : .62f) * (Max.Y - Min.Y);
+
+    private Vector3 PortraitTarget(AvatarPose pose, float span)
+    {
+        var target = RestHead ?? (Min + Max) * .5f;
+        target.Y = Max.Y - span * .405f;
+        if (RestHead is not { } rest || !pose.TryGetHumanoidWorldPosition(HumanoidBone.Head, out var head)) return target;
+        // Let small nods and breathing read as movement. Follow larger excursions (bow, sit).
+        var delta = head - rest;
+        var length = delta.Length();
+        var slack = span * .07f;
+        return length > slack ? target + delta * (1 - slack / length) : target;
+    }
+
+    internal void FollowHead(StageCamera camera, AvatarPose pose, AvatarFramingMode mode, float aspect)
+    {
+        if (mode == AvatarFramingMode.FullBody || RestHead is null) return;
+        var target = PortraitTarget(pose, PortraitSpan(mode, Math.Max(.1f, aspect)));
+        var offset = target - camera.Target;
+        if (offset.LengthSquared() < 1e-10f) return;
+        // Translate the orbit centre and its home by the same amount, keeping the user's zoom and rotation.
+        var eye = camera.Eye + offset;
+        camera.SetView(camera.HomeEye + offset, target);
+        camera.SetView(eye, target, makeHome: false);
     }
 }
