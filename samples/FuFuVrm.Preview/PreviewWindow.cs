@@ -8,6 +8,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.Styling;
 using Avalonia.Threading;
 using FuFuVrm.Avalonia;
 using static FuFuVrm.Preview.ShowcaseStyle;
@@ -17,6 +18,8 @@ namespace FuFuVrm.Preview;
 /// <summary>Read-only desktop viewer. Composition, camera and playback policy belong to this host.</summary>
 internal sealed class PreviewWindow : Window
 {
+    private readonly ShowcaseStyle _style = new();
+    private ViewerPreferences _settings = ViewerPreferences.Load(ViewerPreferences.FilePath);
     private readonly VrmCharacterView _view = new()
     {
         ShaderStyle = ToonShaderStyle.CreateClassicCel(), ClipToBounds = true,
@@ -27,16 +30,13 @@ internal sealed class PreviewWindow : Window
     private readonly Grid _header = new() { ColumnDefinitions = new("Auto,*,Auto"), Margin = new(24, 16, 24, 4) };
     private readonly Border _dock = new()
     {
-        Background = Brush.Parse("#F7FFFFFF"), BorderBrush = Brushes.White, BorderThickness = new(1),
+        BorderThickness = new(1),
         CornerRadius = new(20), HorizontalAlignment = HorizontalAlignment.Center,
-        Padding = new(8), Margin = new(0, 4, 0, 18), BoxShadow = BoxShadows.Parse("0 5 20 0 #1925325C")
+        Padding = new(8), Margin = new(0, 4, 0, 18)
     };
-    private readonly TextBlock _name = Label("", 18, Ink, FontWeight.SemiBold);
-    private readonly TextBlock _byline = Label("", 12, Muted);
-    private readonly TextBlock _selection = Label("", 13, Ink, FontWeight.Medium);
-    private readonly TextBlock _notice = Label("", 13, Brushes.White);
+    private readonly TextBlock _name, _byline, _selection, _notice;
     private readonly Border _toast;
-    private readonly Button _play, _rotate, _open, _info, _motion;
+    private readonly Button _play, _rotate, _open, _info, _motion, _theme;
     private readonly Dictionary<AvatarFramingMode, Button> _frames = [];
     private readonly DispatcherTimer _orbit = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private readonly DispatcherTimer _hideToast = new() { Interval = TimeSpan.FromSeconds(6) };
@@ -63,44 +63,45 @@ internal sealed class PreviewWindow : Window
             Width = Math.Min(Width, screen.WorkingArea.Width / screen.Scaling * .94);
             Height = Math.Min(Height, screen.WorkingArea.Height / screen.Scaling * .90);
         }
-        Background = new LinearGradientBrush
-        {
-            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
-            EndPoint = new RelativePoint(.25, 1, RelativeUnit.Relative),
-            GradientStops = [new(Color.Parse("#F6F8FF"), 0), new(Color.Parse("#E1E6F7"), .62), new(Color.Parse("#D7DBF0"), 1)]
-        };
+        _name = _style.Label("", 18, _style.Ink, FontWeight.SemiBold);
+        _byline = _style.Label("", 12, _style.Muted);
+        _selection = _style.Label("", 13, _style.Ink, FontWeight.Medium);
+        _notice = _style.Label("", 13, Brushes.White);
         _view.ShaderStyle.GroundShadowEnabled = true;
         _view.ShaderStyle.GroundShadowOpacity = .19f;
-        _info = ActionButton(Icon(Info, Muted), "角色信息与快捷键  ·  I", Details);
-        _open = ActionButton(Row(8, Icon(Folder, Brushes.White, 19), Label("打开角色", 13, Brushes.White, FontWeight.Medium)),
+        _info = _style.ActionButton(Icon(Info, _style.Muted), "角色信息与快捷键  ·  I", Details);
+        _open = _style.ActionButton(Row(8, Icon(Folder, Brushes.White, 19), _style.Label("打开角色", 13, Brushes.White, FontWeight.Medium)),
             "打开角色  ·  Ctrl+O", () => PickFile(false), true);
         _open.Padding = new Thickness(15, 0);
-        var focus = ActionButton(Icon(Expand, Ink), "全屏展示  ·  F11，Esc 退出", TogglePresentation);
+        var focus = _style.ActionButton(Icon(Expand, _style.Ink), "全屏展示  ·  F11，Esc 退出", TogglePresentation);
         var text = new StackPanel { Spacing = 2, Margin = new(12, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center,
             Children = { _name, _byline } };
-        var tools = Row(5, _info, focus, _open);
+        _theme = _style.ActionButton(Icon(Moon, _style.Ink), "外观", ThemeMenu);
+        ActualThemeVariantChanged += (_, _) => ApplyPalette();
+        SetTheme(_settings.Theme, persist: false);
+        var tools = Row(5, _info, _theme, focus, _open);
         Grid.SetColumn(text, 1);
         Grid.SetColumn(tools, 2);
-        _header.Children.Add(Mark());
+        _header.Children.Add(_style.Mark());
         _header.Children.Add(text);
         _header.Children.Add(tools);
 
-        _play = ActionButton(Icon(Pause, Brushes.White), "暂停  ·  空格", TogglePlayback, true);
+        _play = _style.ActionButton(Icon(Pause, Brushes.White), "暂停  ·  空格", TogglePlayback, true);
         _play.CornerRadius = new CornerRadius(20);
-        _motion = ActionButton(Row(5, _selection, Icon(Down, Muted, 16)), "姿态与动作  ·  Ctrl+M 加载 VRMA", MotionMenu);
-        _rotate = ActionButton(Icon(Rotate, Ink), "自动环视", () => SetOrbit(!_orbit.IsEnabled));
-        var home = ActionButton(Icon(ShowcaseStyle.Reset, Ink), "重置镜头和站位  ·  R", Reset);
-        var bar = Row(3, _play, _motion, Divider());
+        _motion = _style.ActionButton(Row(5, _selection, Icon(Down, _style.Muted, 16)), "姿态与动作  ·  Ctrl+M 加载 VRMA", MotionMenu);
+        _rotate = _style.ActionButton(Icon(Rotate, _style.Ink), "自动环视", () => SetOrbit(!_orbit.IsEnabled));
+        var home = _style.ActionButton(Icon(ShowcaseStyle.Reset, _style.Ink), "重置镜头和站位  ·  R", Reset);
+        var bar = Row(3, _play, _motion, _style.Divider());
         foreach (var (mode, label, key) in new[]
         {
             (AvatarFramingMode.FullBody, "全身", 1), (AvatarFramingMode.UpperBody, "半身", 2), (AvatarFramingMode.Bust, "特写", 3)
         })
         {
-            var button = ActionButton(Label(label, 13), $"{label}  ·  {key}", () => Frame(mode));
+            var button = _style.ActionButton(_style.Label(label, 13), $"{label}  ·  {key}", () => Frame(mode));
             _frames.Add(mode, button);
             bar.Children.Add(button);
         }
-        bar.Children.Add(Divider());
+        bar.Children.Add(_style.Divider());
         bar.Children.Add(_rotate);
         bar.Children.Add(home);
         _dock.Child = bar;
@@ -110,7 +111,7 @@ internal sealed class PreviewWindow : Window
         {
             IsVisible = false, Child = _notice, MaxWidth = 500, Margin = new(16, 10), Padding = new(16, 10),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top,
-            CornerRadius = new(12), IsHitTestVisible = false, Background = Ink
+            CornerRadius = new(12), IsHitTestVisible = false, Background = _style.Notice
         };
         _stage.Children.Add(_backdrop);
         _stage.Children.Add(_view);
@@ -139,6 +140,8 @@ internal sealed class PreviewWindow : Window
             var compact = ClientSize.Width < 600;
             _header.Margin = compact ? new(12, 10, 12, 4) : new(24, 16, 24, 4);
             _selection.MaxWidth = compact ? 60 : 132;
+            _open.Padding = compact ? new(9, 0) : new(15, 0);
+            tools.Spacing = compact ? 1 : 5;
             foreach (var b in _frames.Values) b.Padding = compact ? new(7, 0) : new(14, 0);
         };
         AddHandler(KeyDownEvent, Keys, RoutingStrategies.Tunnel);
@@ -158,11 +161,22 @@ internal sealed class PreviewWindow : Window
                 await OpenFilesAsync(files.Select(item => item.TryGetLocalPath() ?? "").ToArray());
         });
         Closed += (_, _) => { _closed = true; _hideToast.Stop(); _orbit.Stop(); };
+        // Keep the demo out of the first rendered frame when a local default is available.
+        var startup = model ?? _settings.DefaultAvatar;
+        _view.IsVisible = startup is null;
         Opened += async (_, _) =>
         {
-            Present(null);
-            if (model is not null || motion is not null)
-                await OpenFilesAsync(new[] { model, motion }.OfType<string>().ToArray());
+            if (startup is null) Present(null);
+            else _name.Text = "正在打开角色…";
+            if (startup is not null || motion is not null)
+                await OpenFilesAsync(new[] { startup, motion }.OfType<string>().ToArray());
+            if (_closed || startup is null) return;
+            if (_choices.Length == 0)
+            {
+                Present(null);
+                if (model is null) Notify("默认角色或动作无法打开，暂用内置示例。可在角色信息中更换默认角色。", true);
+            }
+            _view.IsVisible = true;
         };
     }
 
@@ -308,8 +322,8 @@ internal sealed class PreviewWindow : Window
         UpdateBackdrop();
         foreach (var (preset, button) in _frames)
         {
-            button.Background = preset == mode ? Selection : Brushes.Transparent;
-            ((TextBlock)button.Content!).Foreground = preset == mode ? Accent : Muted;
+            button.Background = preset == mode ? _style.Selection : Brushes.Transparent;
+            ((TextBlock)button.Content!).Foreground = preset == mode ? _style.Accent : _style.Muted;
         }
         _view.RequestRedraw();
     }
@@ -332,7 +346,7 @@ internal sealed class PreviewWindow : Window
         if (_orbit.IsEnabled == enabled) return;
         _lastOrbit = Stopwatch.GetTimestamp();
         _orbit.IsEnabled = enabled;
-        _rotate.Background = enabled ? Selection : Brushes.Transparent;
+        _rotate.Background = enabled ? _style.Selection : Brushes.Transparent;
         Hint(_rotate, enabled ? "停止环视" : "自动环视");
     }
 
@@ -346,26 +360,93 @@ internal sealed class PreviewWindow : Window
         else _toast.IsVisible = false;
     }
 
+    private void ApplyPalette() => _style.Apply(this, _dock, _backdrop, ActualThemeVariant == ThemeVariant.Dark);
+
+    private static string ThemeTitle(ViewerTheme theme) => theme switch
+    {
+        ViewerTheme.Light => "浅色",
+        ViewerTheme.Dark => "深色",
+        _ => "跟随系统"
+    };
+
+    private void SetTheme(ViewerTheme theme, bool persist = true)
+    {
+        RequestedThemeVariant = theme switch
+        {
+            ViewerTheme.Dark => ThemeVariant.Dark,
+            ViewerTheme.Light => ThemeVariant.Light,
+            _ => ThemeVariant.Default
+        };
+        ApplyPalette();
+        _theme.Content = Icon(theme switch
+        {
+            ViewerTheme.Light => Sun,
+            ViewerTheme.Dark => Moon,
+            _ => ShowcaseStyle.Monitor
+        }, _style.Ink);
+        Hint(_theme, $"外观：{ThemeTitle(theme)}  ·  T 切换明暗");
+        _settings = _settings with { Theme = theme };
+        if (persist && !_settings.TrySave(ViewerPreferences.FilePath))
+            Notify("无法保存外观，此次切换仅在当前窗口有效。", true);
+    }
+
+    private void ThemeMenu()
+    {
+        var menu = new MenuFlyout { Placement = PlacementMode.BottomEdgeAlignedRight };
+        foreach (var theme in Enum.GetValues<ViewerTheme>())
+        {
+            var item = new MenuItem
+            {
+                Header = ThemeTitle(theme), IsChecked = _settings.Theme == theme, ToggleType = MenuItemToggleType.Radio
+            };
+            item.Click += (_, _) => SetTheme(theme);
+            menu.Items.Add(item);
+        }
+        menu.ShowAt(_theme);
+    }
+
     private void Details()
     {
         var doc = _view.Runtime.Document;
         var backend = _view.GetDiagnostics();
         var triangles = doc.Meshes.SelectMany(m => m.Primitives).Sum(p => p.Indices.Length / 3L);
         var details = new StackPanel { Spacing = 8, Width = 275 };
-        details.Children.Add(Label(_name.Text ?? "", 17, Ink, FontWeight.SemiBold));
+        details.Children.Add(_style.Label(_name.Text ?? "", 17, _style.Ink, FontWeight.SemiBold));
         if (!_view.IsPlaceholderAvatar)
         {
-            details.Children.Add(Label($"{Format}   ·   {doc.Metadata.Author}", 13, Muted));
-            details.Children.Add(Label(Path.GetFileName(_view.LoadedAssetReport.ModelPath), 13, Muted));
+            details.Children.Add(_style.Label($"{Format}   ·   {doc.Metadata.Author}", 13, _style.Muted));
+            details.Children.Add(_style.Label(Path.GetFileName(_view.LoadedAssetReport.ModelPath), 13, _style.Muted));
         }
-        details.Children.Add(Label($"{doc.HumanoidBones.Count} 人形骨   ·   {triangles:N0} 三角面   ·   {doc.Expressions.Count} 表情", 13));
-        details.Children.Add(Label($"{doc.Materials.Count} 材质   ·   {doc.Textures.Count} 纹理   ·   {backend.BackendKind}", 13));
+        details.Children.Add(_style.Label($"{doc.HumanoidBones.Count} 人形骨   ·   {triangles:N0} 三角面   ·   {doc.Expressions.Count} 表情", 13));
+        details.Children.Add(_style.Label($"{doc.Materials.Count} 材质   ·   {doc.Textures.Count} 纹理   ·   {backend.BackendKind}", 13));
+        var flyout = new Flyout { Content = details, Placement = PlacementMode.BottomEdgeAlignedRight };
+        var current = _view.IsPlaceholderAvatar ? null : _view.LoadedAssetReport.RequestedPath;
+        var canPin = ViewerPreferences.IsLocalModel(current) && !string.Equals(current, _settings.DefaultAvatar,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        if (canPin || _settings.DefaultAvatar is not null)
+        {
+            var button = new Button
+            {
+                Content = canPin ? "将此角色设为启动默认" : "恢复内置示例为启动默认",
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Center
+            };
+            button.Click += (_, _) =>
+            {
+                flyout.Hide();
+                var updated = _settings with { DefaultAvatar = canPin ? current : null };
+                if (!updated.TrySave(ViewerPreferences.FilePath)) { Notify("无法保存默认角色，请检查本机设置目录。", true); return; }
+                _settings = updated;
+                Notify(canPin ? "下次启动将打开此角色。" : "下次启动将显示内置示例。", seconds: 2);
+            };
+            details.Children.Add(button);
+        }
         details.Children.Add(new Separator());
-        details.Children.Add(Label("右键 / 中键拖动旋转，滚轮缩放", 13));
-        details.Children.Add(Label("空格 播放或暂停     1 / 2 / 3 取景", 13));
-        details.Children.Add(Label("W / S 前后走    A / D 转向    R 复位", 13));
-        details.Children.Add(Label("Ctrl+M 打开 VRMA     F11 全屏展示", 13));
-        new Flyout { Content = details, Placement = PlacementMode.BottomEdgeAlignedRight }.ShowAt(_info);
+        details.Children.Add(_style.Label("右键 / 中键拖动旋转，滚轮缩放", 13));
+        details.Children.Add(_style.Label("空格 播放或暂停     1 / 2 / 3 取景", 13));
+        details.Children.Add(_style.Label("W / S 前后走    A / D 转向    R 复位", 13));
+        details.Children.Add(_style.Label("Ctrl+M 打开 VRMA     F11 全屏展示", 13));
+        details.Children.Add(_style.Label("T 切换明暗     外观菜单可跟随系统", 13));
+        flyout.ShowAt(_info);
     }
 
     private void Keys(object? sender, KeyEventArgs e)
@@ -376,13 +457,14 @@ internal sealed class PreviewWindow : Window
             e.Handled = true;
             return;
         }
-        if (e.KeyModifiers != KeyModifiers.None) return;
+        if (e.KeyModifiers != KeyModifiers.None || _choices.Length == 0) return;
         var runtime = _view.Runtime;
         var gait = runtime.Locomotion;
         var yaw = runtime.CurrentTurnYawDegrees;
         switch (e.Key)
         {
             case Key.F11: TogglePresentation(); break;
+            case Key.T: SetTheme(ActualThemeVariant == ThemeVariant.Dark ? ViewerTheme.Light : ViewerTheme.Dark); break;
             case Key.Space: TogglePlayback(); break;
             case Key.D1: Frame(AvatarFramingMode.FullBody); break;
             case Key.D2: Frame(AvatarFramingMode.UpperBody); break;
@@ -407,7 +489,7 @@ internal sealed class PreviewWindow : Window
     private void Notify(string message, bool error = false, double seconds = 6)
     {
         _notice.Text = message;
-        _toast.Background = error ? Brush.Parse("#852A46") : Ink;
+        _toast.Background = error ? Brush.Parse("#852A46") : _style.Notice;
         _toast.IsVisible = true;
         _hideToast.Stop();
         _hideToast.Interval = TimeSpan.FromSeconds(seconds);

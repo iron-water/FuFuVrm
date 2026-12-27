@@ -9,7 +9,7 @@ internal sealed class PreviewApp(string? model, string? motion, bool driveWindow
 {
     public override void Initialize()
     {
-        RequestedThemeVariant = driveWindow ? ThemeVariant.Dark : ThemeVariant.Light;
+        RequestedThemeVariant = driveWindow ? ThemeVariant.Dark : ThemeVariant.Default;
         Styles.Add(new FluentTheme());
     }
 

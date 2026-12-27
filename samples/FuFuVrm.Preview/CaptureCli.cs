@@ -85,6 +85,9 @@ internal static class CaptureCli
 
           FuFuVrm.Preview [--vrm <file.vrm|file.glb|manifest.json>] [--vrma <clip.vrma>]
               Standalone viewer. Open or drop a local model and optionally a VRMA motion.
+              I opens character info to set or clear the startup model. --vrm overrides it for this launch.
+              T switches light/dark. The appearance menu also offers system theme. Both settings are per-user.
+              Capture, drive and headless modes ignore the interactive viewer's saved settings.
               Ctrl+O opens a file; Space pauses; 1/2/3 frame; F11 presents; Esc exits presentation.
               Right/middle drag orbits; wheel zooms; double-click right/middle resets the camera.
 
@@ -93,7 +96,7 @@ internal static class CaptureCli
               --drive-stdio: caller supplies ticks; --drive-window: live view supplies ticks. EOF ends both.
 
           FuFuVrm.Preview --selftest-headless
-              Headless smoke test (procedural avatar, presentation pose, camera and Skia 2D).
+              Headless smoke test (temporary settings, procedural avatar, presentation pose, camera and Skia 2D).
               It does not open a window and does not prove OpenGL or real-model rendering.
 
           FuFuVrm.Preview --capture <out.png> [options]

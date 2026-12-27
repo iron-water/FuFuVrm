@@ -12,9 +12,13 @@ dotnet run --project samples/FuFuVrm.Preview -c Release -- --vrm avatar.vrm --vr
 ```
 
 - Open a local VRM, GLB or character manifest (JSON) with **Ctrl+O**, or drop one into the window. Drop a VRMA alongside a character or use **Ctrl+M** to play it on the current model. The motion menu also lists embedded clips and manifest slots.
-- Compatible rigs start with relaxed arms. Select the original pose to see the unposed model. No bones, materials or source files are edited. Without a model, the viewer labels the procedural example explicitly. A failed import keeps the previous character.
-- **Space** pauses playback; **1 / 2 / 3** switch between full body, upper body and portrait. Right/middle drag orbits, the wheel zooms, and double-clicking the right/middle button restores the view. **R** resets stance location and camera. **I** shows asset information. **F11** presents full screen without controls; **Esc** returns to the window.
+- Press **I** for character info and set the current local file as your startup character. Open the same panel on the default character to restore the built-in example. An explicit `--vrm` overrides the default for that launch only. If the saved file is unavailable, the viewer shows a notice and the labeled example.
+- Choose **System**, **Light** or **Dark** in the top-right appearance menu, or press **T** to switch between light and dark. This changes the viewer, not the character's materials, pose or playback.
+- Compatible rigs start with relaxed arms. Select the original pose to see the unposed model. A failed import keeps the previous character.
+- **Space** pauses playback; **1 / 2 / 3** switch between full body, upper body and portrait. Right/middle drag orbits, the wheel zooms, and double-clicking the right/middle button restores the view. **R** resets stance location and camera. **F11** presents full screen without controls; **Esc** returns to the window.
 - **W / S** move, **A / D** turn during playback. In the window, **Esc** stops motion and returns to the display pose. No external character files are bundled.
+
+The viewer remembers the theme and the startup file's absolute path in the user's local app data (`FuFuVrm/Preview/settings.json`). It does not copy or edit the file. A new profile follows the system theme and shows the built-in example. Capture, drive and headless modes ignore this profile.
 
 ## Layered Architecture (Zero Cross-Host Coupling)
 

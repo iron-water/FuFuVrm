@@ -7,13 +7,43 @@ using Glyph = Avalonia.Controls.Shapes.Path;
 
 namespace FuFuVrm.Preview;
 
-internal static class ShowcaseStyle
+/// <summary>Window-local brushes. Updating them leaves focus, camera, avatar and playback intact.</summary>
+internal sealed class ShowcaseStyle
 {
-    internal static readonly IBrush Ink = Brush.Parse("#21243A");
-    internal static readonly IBrush Muted = Brush.Parse("#586079");
-    internal static readonly IBrush Accent = Brush.Parse("#5346CD");
-    internal static readonly IBrush Selection = Brush.Parse("#EAE8FF");
-    internal static readonly IBrush Line = Brush.Parse("#D9DEEB");
+    internal readonly SolidColorBrush Ink = new();
+    internal readonly SolidColorBrush Muted = new();
+    internal readonly SolidColorBrush Accent = new();
+    internal readonly SolidColorBrush Selection = new();
+    internal readonly SolidColorBrush Notice = new();
+    private readonly SolidColorBrush _line = new();
+    private readonly SolidColorBrush _hover = new();
+    private readonly SolidColorBrush _pressed = new();
+    private readonly SolidColorBrush _primary = new();
+
+    internal void Apply(Window window, Border dock, StudioBackdrop studio, bool dark)
+    {
+        Color Tone(string day, string night) => Color.Parse(dark ? night : day);
+        Ink.Color = Tone("#21243A", "#F1F3FF");
+        Muted.Color = Tone("#586079", "#BBC3DA");
+        Accent.Color = Tone("#5346CD", "#C6BCFF");
+        Selection.Color = Tone("#EAE8FF", "#403969");
+        Notice.Color = Tone("#21243A", "#383F60");
+        _line.Color = Tone("#D9DEEB", "#424964");
+        _hover.Color = Tone("#E6E9F4", "#343D59");
+        _pressed.Color = Tone("#DADDEE", "#454E6E");
+        _primary.Color = Tone("#5346CD", "#6655D4");
+        dock.Background = new SolidColorBrush(Tone("#F7FFFFFF", "#FA1C2236"));
+        dock.BorderBrush = new SolidColorBrush(Tone("#FFFFFF", "#414966"));
+        dock.BoxShadow = BoxShadows.Parse(dark ? "0 7 24 0 #50030813" : "0 5 20 0 #1925325C");
+        window.Background = new LinearGradientBrush
+        {
+            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+            EndPoint = new RelativePoint(.25, 1, RelativeUnit.Relative),
+            GradientStops = [new(Tone("#F6F8FF", "#0D1120"), 0), new(Tone("#E1E6F7", "#191F38"), .62),
+                new(Tone("#D7DBF0", "#101727"), 1)]
+        };
+        studio.Apply(dark);
+    }
 
     // Stroke icons in a single 24-unit coordinate system; no icon font, images or web content.
     internal const string Folder = "M3 17V5Q3 4 4 4H9L12 7H19Q20 7 20 8V10 M3 18L6 10H22L19 19Q18.7 20 17.5 20H4Q2.3 20 3 18Z";
@@ -25,7 +55,11 @@ internal static class ShowcaseStyle
     internal const string Play = "M6 3.5V20.5L20 12Z";
     internal const string Pause = "M6 4H10V20H6Z M14 4H18V20H14Z";
 
-    internal static Control Mark() => new Viewbox
+    internal const string Moon = "M20.7 14A9.2 9.2 0 0 1 10 3.3A9.2 9.2 0 1 0 20.7 14Z";
+    internal const string Sun = "M12 7.5A4.5 4.5 0 1 0 12.01 7.5Z M12 1V4 M12 20V23 M1 12H4 M20 12H23 M4.2 4.2L6.3 6.3 M17.7 17.7L19.8 19.8 M4.2 19.8L6.3 17.7 M17.7 6.3L19.8 4.2";
+    internal const string Monitor = "M4 4H20Q22 4 22 6V15Q22 17 20 17H4Q2 17 2 15V6Q2 4 4 4Z M12 17V21 M8 21H16";
+
+    internal Control Mark() => new Viewbox
     {
         Width = 35, Height = 35,
         Child = new Canvas
@@ -57,7 +91,7 @@ internal static class ShowcaseStyle
         }
     };
 
-    internal static TextBlock Label(string text, double size = 14, IBrush? brush = null, FontWeight? weight = null) => new()
+    internal TextBlock Label(string text, double size = 14, IBrush? brush = null, FontWeight? weight = null) => new()
     {
         Text = text, Foreground = brush ?? Ink, FontWeight = weight ?? FontWeight.Normal, FontSize = size,
         VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1
@@ -70,9 +104,9 @@ internal static class ShowcaseStyle
         return panel;
     }
 
-    internal static Border Divider() => new()
+    internal Border Divider() => new()
     {
-        Height = 21, Width = 1, Background = Line, Margin = new Thickness(5, 0), VerticalAlignment = VerticalAlignment.Center
+        Height = 21, Width = 1, Background = _line, Margin = new Thickness(5, 0), VerticalAlignment = VerticalAlignment.Center
     };
 
     internal static void Hint(Control control, string text)
@@ -81,17 +115,17 @@ internal static class ShowcaseStyle
         AutomationProperties.SetName(control, text);
     }
 
-    internal static Button ActionButton(Control child, string hint, Action click, bool primary = false)
+    internal Button ActionButton(Control child, string hint, Action click, bool primary = false)
     {
         var button = new Button
         {
             Content = child, Height = 38, MinWidth = 38, Padding = new Thickness(8, 0),
-            CornerRadius = new CornerRadius(11), Background = primary ? Accent : Brushes.Transparent,
+            CornerRadius = new CornerRadius(11), Background = primary ? _primary : Brushes.Transparent,
             BorderThickness = new Thickness(0), HorizontalContentAlignment = HorizontalAlignment.Center,
             VerticalContentAlignment = VerticalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
         };
-        button.Resources["ButtonBackgroundPointerOver"] = Brush.Parse(primary ? "#4539BC" : "#E6E9F4");
-        button.Resources["ButtonBackgroundPressed"] = Brush.Parse(primary ? "#372AA6" : "#DADDEE");
+        button.Resources["ButtonBackgroundPointerOver"] = primary ? Brush.Parse("#493FB9") : _hover;
+        button.Resources["ButtonBackgroundPressed"] = primary ? Brush.Parse("#372AA6") : _pressed;
         Hint(button, hint);
         button.Click += (_, _) => click();
         return button;
@@ -101,14 +135,23 @@ internal static class ShowcaseStyle
 /// <summary>A static studio sweep behind the viewport. It never advances the simulation.</summary>
 internal sealed class StudioBackdrop : Control
 {
-    private readonly RadialGradientBrush _light = new()
+    private readonly RadialGradientBrush _light = new();
+    private readonly Pen _ring = new() { Thickness = 1.4 };
+    private readonly Pen _registration = new() { Thickness = 1.4 };
+    private readonly Pen _floor = new() { Thickness = 1 };
+    private IBrush _platform = Brushes.Transparent;
+
+    internal void Apply(bool dark)
     {
-        GradientStops = [new(Color.Parse("#EAFFFFFF"), 0), new(Color.Parse("#91FFFFFF"), .65), new(Colors.Transparent, 1)]
-    };
-    private readonly Pen _ring = new(Brush.Parse("#39FFFFFF"), 1.4);
-    private readonly Pen _registration = new(Brush.Parse("#637E83BA"), 1.4);
-    private readonly Pen _floor = new(Brush.Parse("#86FFFFFF"), 1);
-    private readonly IBrush _platform = Brush.Parse("#48FFFFFF");
+        _light.GradientStops = dark
+            ? [new(Color.Parse("#CF44446F"), 0), new(Color.Parse("#9C2B3158"), .65), new(Color.Parse("#002B3158"), 1)]
+            : [new(Color.Parse("#EAFFFFFF"), 0), new(Color.Parse("#91FFFFFF"), .65), new(Colors.Transparent, 1)];
+        _ring.Brush = Brush.Parse(dark ? "#338F97D0" : "#39FFFFFF");
+        _registration.Brush = Brush.Parse(dark ? "#8BA8B2F7" : "#637E83BA");
+        _floor.Brush = Brush.Parse(dark ? "#668691D5" : "#86FFFFFF");
+        _platform = Brush.Parse(dark ? "#307585D3" : "#48FFFFFF");
+        InvalidateVisual();
+    }
 
     public override void Render(DrawingContext context)
     {

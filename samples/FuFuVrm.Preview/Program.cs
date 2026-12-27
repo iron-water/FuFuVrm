@@ -73,8 +73,45 @@ internal static class Program
         }
     }
 
+    // Exercise the persisted format without reading or writing the desktop user's profile.
+    private static bool CheckViewerPreferences()
+    {
+        var temp = Directory.CreateTempSubdirectory("FuFuVrm-viewer-");
+        try
+        {
+            var file = Path.Combine(temp.FullName, "profile", "settings.json");
+            if (ViewerPreferences.Load(file) != new ViewerPreferences()) return false;
+            foreach (var (theme, name) in new[]
+            {
+                (ViewerTheme.System, "角色 1.VRM"), (ViewerTheme.Light, "avatar.glb"), (ViewerTheme.Dark, "cast.json")
+            })
+            {
+                var settings = new ViewerPreferences(theme, Path.Combine(temp.FullName, name));
+                if (!settings.TrySave(file) || ViewerPreferences.Load(file) != settings) return false;
+            }
+            var pinned = ViewerPreferences.Load(file);
+            foreach (var invalid in new[] { "relative.vrm", "//host/share/model.vrm", @"\\host\share\model.vrm",
+                Path.Combine(temp.FullName, "clip.vrma"), pinned.DefaultAvatar + "\0.vrm" })
+            {
+                if ((pinned with { DefaultAvatar = invalid }).TrySave(file) || ViewerPreferences.Load(file) != pinned) return false;
+            }
+            var cleared = pinned with { DefaultAvatar = null };
+            if (!cleared.TrySave(file) || ViewerPreferences.Load(file) != new ViewerPreferences(ViewerTheme.Dark)) return false;
+            File.WriteAllText(file, """{"Theme":"Light","DefaultAvatar":"relative.vrm"}""");
+            if (ViewerPreferences.Load(file) != new ViewerPreferences(ViewerTheme.Light)) return false;
+            File.WriteAllText(file, "{");
+            return ViewerPreferences.Load(file) == new ViewerPreferences() && !pinned.TrySave(null);
+        }
+        finally { temp.Delete(recursive: true); }
+    }
+
     private static int RunHeadlessSmokeTest()
     {
+        if (!CheckViewerPreferences())
+        {
+            Console.Error.WriteLine("Viewer preference round-trip or fallback failed.");
+            return 4;
+        }
         var (model, motion) = Showcase.SelectFiles(["action.VRMA", "avatar.VRM"]);
         if (model != Path.GetFullPath("avatar.VRM") || motion != Path.GetFullPath("action.VRMA")) return 4;
         try { Showcase.SelectFiles(["one.vrm", "two.glb"]); return 4; }
@@ -140,7 +177,7 @@ internal static class Program
 
         Console.WriteLine(
             $"FuFuVrm headless smoke OK: nodes={doc.Nodes.Count}, chains={controller.Runtime.SpringBones.ChainCount}, " +
-            $"lipOpen={controller.LipSync.CurrentOpenness:F2}, visibleSamples={nonTransparentPixels}, stance=restored, framing=ok");
+            $"lipOpen={controller.LipSync.CurrentOpenness:F2}, visibleSamples={nonTransparentPixels}, stance=restored, framing=ok, preferences=ok");
         return 0;
     }
 }
