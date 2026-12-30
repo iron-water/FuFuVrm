@@ -47,6 +47,12 @@ public sealed class AvatarRuntime
     /// <summary>Optional ambient wind applied to SpringBone chains (hair, ribbon, tie).</summary>
     public Vector3 AmbientWind { get; set { if (VrmMath.IsFinite(value)) field = value; } } = new(0.65f, 0.12f, -0.25f);
 
+    /// <summary>Steady world-space external force added to SpringBone physics (debug wind/gravity override).</summary>
+    public Vector3 ConstantExternalForce { get; set { if (VrmMath.IsFinite(value)) field = value; } }
+
+    /// <summary>Enables or disables SpringBone simulation stepping for the character.</summary>
+    public bool EnableSpringBones { get; set; } = true;
+
     /// <summary>
     /// Host movement velocity (e.g., desktop pet walking or being dragged across screen).
     /// Produces opposing aerodynamic drag on SpringBone chains so hair trails naturally behind motion.
@@ -194,15 +200,18 @@ public sealed class AvatarRuntime
         if (poseMutatedAfterConstraints && Document.NodeConstraints.Count > 0)
             Pose.EvaluateWorldMatrices();
 
-        // 7. SpringBone Verlet physics with oscillating breeze, movement trailing drag, and decaying impulses.
-        var windPulse = new Vector3(
-            AmbientWind.X * (0.75f + 0.45f * MathF.Sin(_elapsed * 1.9f)),
-            AmbientWind.Y * MathF.Cos(_elapsed * 1.3f),
-            AmbientWind.Z * (0.8f + 0.35f * MathF.Sin(_elapsed * 2.4f + 1.1f)));
-        var totalForce = windPulse - ExternalVelocity * 2.2f + _transientImpulse;
-        SpringBones.Step(Pose, dt, totalForce);
-        if (SpringBones.ChainCount > 0 && Document.NodeConstraints.Count > 0)
-            Pose.EvaluateWorldMatrices();
+        // 7. SpringBone Verlet physics with oscillating breeze, steady external force, movement drag, and decaying impulses.
+        if (EnableSpringBones)
+        {
+            var windPulse = new Vector3(
+                AmbientWind.X * (0.75f + 0.45f * MathF.Sin(_elapsed * 1.9f)),
+                AmbientWind.Y * MathF.Cos(_elapsed * 1.3f),
+                AmbientWind.Z * (0.8f + 0.35f * MathF.Sin(_elapsed * 2.4f + 1.1f)));
+            var totalForce = windPulse + ConstantExternalForce - ExternalVelocity * 2.2f + _transientImpulse;
+            SpringBones.Step(Pose, dt, totalForce);
+            if (SpringBones.ChainCount > 0 && Document.NodeConstraints.Count > 0)
+                Pose.EvaluateWorldMatrices();
+        }
         _transientImpulse *= MathF.Exp(-8.5f * dt);
         if (_transientImpulse.LengthSquared() < 1e-4f) _transientImpulse = Vector3.Zero;
 

@@ -199,6 +199,34 @@ internal static class Program
             Math.Abs(bust.ZoomScale - .95f) < .001f && Math.Abs(bust.OrbitYawDegrees - 12) < .01f;
     }
 
+    private static bool CheckViewerInspector(VrmDocument doc)
+    {
+        // Thumbnail decoding must safely return null when absent or out of range.
+        if (PreviewWindow.DecodeThumbnail(doc) is not null) return false;
+
+        var ctrl = new CharacterController(doc);
+        ctrl.Expressions.SetManualOverride("happy", 0.65f);
+        if (MathF.Abs(ctrl.Expressions.GetManualOverride("happy") - 0.65f) > 1e-4f) return false;
+        ctrl.Expressions.ClearManualOverrides();
+        if (ctrl.Expressions.GetManualOverride("happy") != 0f) return false;
+
+        var tail = doc.SpringBoneChains.First(c => c.Name == "TwinTailLeft");
+        var tipIdx = tail.JointNodeIndices[^1];
+        ctrl.Runtime.AmbientWind = Vector3.Zero;
+        ctrl.Runtime.EnableSubtleBreathing = false;
+        ctrl.Runtime.EnableSpringBones = false;
+        var restTip = ctrl.Runtime.Pose.GetNodeWorldPosition(tipIdx);
+        ctrl.Runtime.ConstantExternalForce = new Vector3(12f, 0f, 0f);
+        for (var i = 0; i < 15; i++) ctrl.Step(1f / 60f);
+        var disabledTip = ctrl.Runtime.Pose.GetNodeWorldPosition(tipIdx);
+        if (Vector3.Distance(restTip, disabledTip) > 1e-4f) return false;
+
+        ctrl.Runtime.EnableSpringBones = true;
+        for (var i = 0; i < 30; i++) ctrl.Step(1f / 60f);
+        var blownTip = ctrl.Runtime.Pose.GetNodeWorldPosition(tipIdx);
+        return blownTip.X > restTip.X + 0.02f;
+    }
+
     private static int RunHeadlessSmokeTest()
     {
         if (!CheckViewerPreferences())
@@ -212,6 +240,11 @@ internal static class Program
         catch (InvalidDataException) { /* ambiguous selection must leave the last subject intact */ }
         if (Showcase.OpenError(new FileNotFoundException("private-path")).Contains("private-path")) return 4;
         var doc = ProceduralAvatarBuilder.CreateCyberIdolTestAvatar();
+        if (!CheckViewerInspector(doc))
+        {
+            Console.Error.WriteLine("Viewer inspector hooks (spring toggle, external force, manual override, thumbnail fallback) failed.");
+            return 4;
+        }
         if (!CheckViewerActions(doc))
         {
             Console.Error.WriteLine("Viewer action selection, playback or framing failed.");

@@ -62,6 +62,9 @@ public sealed class ExpressionController
 
     public void ClearManualOverrides() => _manualOverrides.Clear();
 
+    public float GetManualOverride(string expressionName) =>
+        string.IsNullOrWhiteSpace(expressionName) ? 0f : _manualOverrides.GetValueOrDefault(expressionName);
+
     public float GetWeight(string expressionName)
     {
         var key = ResolveAlias(expressionName);

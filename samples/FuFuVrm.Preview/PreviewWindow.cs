@@ -79,6 +79,7 @@ internal sealed partial class PreviewWindow : Window
         _view.ShaderStyle.GroundShadowEnabled = true;
         _view.ShaderStyle.GroundShadowOpacity = .19f;
         _info = _style.ActionButton(Icon(Info, _style.Muted), "角色信息与快捷键  ·  I", Details);
+        _inspectorButton = _style.ActionButton(Icon(Sliders, _style.Ink), "模型调试面板  ·  F2", ToggleInspector);
         _open = _style.ActionButton(Row(8, Icon(Folder, Brushes.White, 19), _style.Label("打开角色", 13, Brushes.White, FontWeight.Medium)),
             "打开角色  ·  Ctrl+O", () => PickFile(false), true);
         _open.Padding = new Thickness(15, 0);
@@ -88,7 +89,7 @@ internal sealed partial class PreviewWindow : Window
         _theme = _style.ActionButton(Icon(Moon, _style.Ink), "外观", ThemeMenu);
         ActualThemeVariantChanged += (_, _) => ApplyPalette();
         SetTheme(_settings.Theme, persist: false);
-        var tools = Row(5, _info, _theme, focus, _open);
+        var tools = Row(5, _inspectorButton, _info, _theme, focus, _open);
         Grid.SetColumn(text, 1);
         Grid.SetColumn(tools, 2);
         _header.Children.Add(_style.Mark());
@@ -126,9 +127,11 @@ internal sealed partial class PreviewWindow : Window
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top,
             CornerRadius = new(12), IsHitTestVisible = false, Background = _style.Notice
         };
+        InitializeInspector();
         _stage.Children.Add(_backdrop);
         _stage.Children.Add(_view);
         _stage.Children.Add(_actionPanel);
+        _stage.Children.Add(_inspector);
         _stage.Children.Add(_toast);
         Grid.SetRow(_stage, 1);
         Grid.SetRow(_dock, 2);
@@ -154,6 +157,7 @@ internal sealed partial class PreviewWindow : Window
         {
             var compact = ClientSize.Width < 660;
             _header.Margin = compact ? new(12, 10, 12, 4) : new(24, 16, 24, 4);
+            _inspector.Width = compact ? Math.Max(260, ClientSize.Width - 28) : 348;
             _selection.Width = compact ? 54 : 88;
             _motion.Padding = compact ? new(3, 0) : new(10, 0);
             leftDivider.IsVisible = rightDivider.IsVisible = !compact;
@@ -194,7 +198,7 @@ internal sealed partial class PreviewWindow : Window
             if (!_busy && e.DataTransfer.TryGetFiles() is { } files)
                 await OpenFilesAsync(files.Select(item => item.TryGetLocalPath() ?? "").ToArray());
         });
-        Closed += (_, _) => { _closed = true; _hideToast.Stop(); _orbit.Stop(); _readback.Stop(); };
+        Closed += (_, _) => { _closed = true; _hideToast.Stop(); _orbit.Stop(); _readback.Stop(); DisposeThumbnail(); };
         // Keep the demo out of the first rendered frame when a local default is available.
         var startup = model ?? _settings.DefaultAvatar;
         _view.IsVisible = startup is null;
@@ -293,6 +297,7 @@ internal sealed partial class PreviewWindow : Window
         Frame(_framing);
         if (action is { } requested && selected is null)
             Notify($"此角色不支持「{Showcase.Label(requested)}」，已显示{_current.Label}。", true);
+        if (_inspector.IsVisible) RebuildInspector();
         RefreshByline();
     }
 
@@ -377,7 +382,7 @@ internal sealed partial class PreviewWindow : Window
         else _toast.IsVisible = false;
     }
 
-    private void ApplyPalette() => _style.Apply(this, _dock, _actionPanel, _backdrop, ActualThemeVariant == ThemeVariant.Dark);
+    private void ApplyPalette() => _style.Apply(this, _dock, _actionPanel, _backdrop, ActualThemeVariant == ThemeVariant.Dark, _inspector);
 
     private static string ThemeTitle(ViewerTheme theme) => theme switch
     {
@@ -483,7 +488,7 @@ internal sealed partial class PreviewWindow : Window
         details.Children.Add(_style.Label("L 单次或循环    Esc 退出全屏或回待机", 13));
         details.Children.Add(_style.Label("空格 播放或暂停     1 / 2 / 3 取景", 13));
         details.Children.Add(_style.Label("W / S 前后走    A / D 转向    R 复位", 13));
-        details.Children.Add(_style.Label("V 切换着色    Ctrl+M 打开 VRMA", 13));
+        details.Children.Add(_style.Label("F2 调试面板    V 切换着色    Ctrl+M VRMA", 13));
         details.Children.Add(_style.Label("F11 全屏展示    T 切换明暗", 13));
         flyout.ShowAt(_info);
     }
@@ -496,12 +501,22 @@ internal sealed partial class PreviewWindow : Window
             e.Handled = true;
             return;
         }
+        if (FocusManager?.GetFocusedElement() is TextBox)
+        {
+            if (e.Key == Key.Escape)
+            {
+                Focus();
+                e.Handled = true;
+            }
+            return;
+        }
         if (e.KeyModifiers != KeyModifiers.None || _choices.Length == 0) return;
         var runtime = _view.Runtime;
         var gait = runtime.Locomotion;
         var yaw = runtime.CurrentTurnYawDegrees;
         switch (e.Key)
         {
+            case Key.F2 when !_presenting: ToggleInspector(); break;
             case Key.F11: TogglePresentation(); break;
             case Key.T: SetTheme(ActualThemeVariant == ThemeVariant.Dark ? ViewerTheme.Light : ViewerTheme.Dark); break;
             case Key.V: SetRenderStyle((_renderStyleIndex + 1) % RenderStyles.Length); break;
@@ -522,6 +537,7 @@ internal sealed partial class PreviewWindow : Window
                 ApplyHeldMovement();
                 break;
             case Key.Escape when _presenting: TogglePresentation(); break;
+            case Key.Escape when _inspector.IsVisible: SetInspectorVisible(false); break;
             case Key.Escape:
                 gait.Stop();
                 _view.Controller.StopSpeech();

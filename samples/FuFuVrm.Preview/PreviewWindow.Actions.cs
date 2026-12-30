@@ -199,7 +199,7 @@ internal sealed partial class PreviewWindow
 
     // Observe the controller only. The viewport owns simulation time, including pause and catch-up.
     private void UpdateReadback() => _readback.IsEnabled = _view.AutoSimulationStepping &&
-        (_track.IsVisible || _framing != AvatarFramingMode.FullBody);
+        (_track.IsVisible || _framing != AvatarFramingMode.FullBody || _inspector.IsVisible);
 
     private void ReadPlayback()
     {
@@ -213,5 +213,6 @@ internal sealed partial class PreviewWindow
         }
         if (_track.IsVisible) _progress.ScaleX = actions.Progress;
         _subject.FollowHead(_view.Camera, _view.Runtime.Pose, _framing, Aspect);
+        UpdateInspectorReadout();
     }
 }

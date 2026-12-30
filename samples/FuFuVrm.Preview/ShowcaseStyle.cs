@@ -20,7 +20,7 @@ internal sealed class ShowcaseStyle
     private readonly SolidColorBrush _pressed = new();
     private readonly SolidColorBrush _primary = new();
 
-    internal void Apply(Window window, Border dock, Border actions, StudioBackdrop studio, bool dark)
+    internal void Apply(Window window, Border dock, Border actions, StudioBackdrop studio, bool dark, Border? inspector = null)
     {
         Color Tone(string day, string night) => Color.Parse(dark ? night : day);
         Ink.Color = Tone("#21243A", "#F1F3FF");
@@ -35,6 +35,12 @@ internal sealed class ShowcaseStyle
         dock.Background = actions.Background = new SolidColorBrush(Tone("#F7FFFFFF", "#FA1C2236"));
         dock.BorderBrush = actions.BorderBrush = new SolidColorBrush(Tone("#FFFFFF", "#414966"));
         dock.BoxShadow = actions.BoxShadow = BoxShadows.Parse(dark ? "0 7 24 0 #50030813" : "0 5 20 0 #1925325C");
+        if (inspector is not null)
+        {
+            inspector.Background = new SolidColorBrush(Tone("#F2FFFFFF", "#F2171D30"));
+            inspector.BorderBrush = new SolidColorBrush(Tone("#D9DEEB", "#414966"));
+            inspector.BoxShadow = BoxShadows.Parse(dark ? "0 8 28 0 #66030813" : "0 6 22 0 #1F25325C");
+        }
         window.Background = new LinearGradientBrush
         {
             StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
@@ -60,6 +66,7 @@ internal sealed class ShowcaseStyle
     internal const string Moon = "M20.7 14A9.2 9.2 0 0 1 10 3.3A9.2 9.2 0 1 0 20.7 14Z";
     internal const string Sun = "M12 7.5A4.5 4.5 0 1 0 12.01 7.5Z M12 1V4 M12 20V23 M1 12H4 M20 12H23 M4.2 4.2L6.3 6.3 M17.7 17.7L19.8 19.8 M4.2 19.8L6.3 17.7 M17.7 6.3L19.8 4.2";
     internal const string Monitor = "M4 4H20Q22 4 22 6V15Q22 17 20 17H4Q2 17 2 15V6Q2 4 4 4Z M12 17V21 M8 21H16";
+    internal const string Sliders = "M4 6H20 M4 12H20 M4 18H20 M9 4V8 M15 10V14 M11 16V20";
 
     internal Control Mark() => new Viewbox
     {
