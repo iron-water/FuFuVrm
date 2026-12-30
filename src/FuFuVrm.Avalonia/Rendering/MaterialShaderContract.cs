@@ -44,6 +44,28 @@ public static class MaterialShaderContract
     public const string GroundHalfExtent = "uGroundHalfExtent";
     public const string ShadowColor = "uShadowColor";
     public const string ShadowOpacity = "uShadowOpacity";
+    public const string IsMToon = "uIsMToon";
+    public const string LightColor = "uLightColor";
+    public const string AmbientColor = "uAmbientColor";
+    public const string SpecularIntensity = "uSpecularIntensity";
+    public const string ShadingShift = "uShadingShift";
+    public const string ShadingToony = "uShadingToony";
+    public const string GiEqualization = "uGiEqualization";
+    public const string RimLift = "uRimLift";
+    public const string RimLightingMix = "uRimLightingMix";
+    public const string MatcapFactor = "uMatcapFactor";
+    public const string UseMatcap = "uUseMatcap";
+    public const string MatcapTex = "uMatcapTex";
+    public const string UseNormalMap = "uUseNormalMap";
+    public const string NormalScale = "uNormalScale";
+    public const string NormalTex = "uNormalTex";
+    public const string UseEmissiveTexture = "uUseEmissiveTexture";
+    public const string EmissiveTex = "uEmissiveTex";
+    public const string EmissiveStrength = "uEmissiveStrength";
+    public const string SrgbOutput = "uSrgbOutput";
+    public const string OutlineWidthMode = "uOutlineWidthMode";
+    public const string OutlineLightingMix = "uOutlineLightingMix";
+    public const string ViewportHeight = "uViewportHeight";
 
     /// <summary>Optional per-vertex COLOR_0 attribute (glTF multiplies base color by it).</summary>
     public const int VertexColorAttributeLocation = 5;
@@ -52,18 +74,24 @@ public static class MaterialShaderContract
     [
         ViewProj, Model, UseSkinning, Bones, ExpressionST,
         BaseTex, ShadeTex, UseShadeTexture,
+        MatcapTex, UseMatcap, MatcapFactor,
+        NormalTex, UseNormalMap, NormalScale,
+        EmissiveTex, UseEmissiveTexture, EmissiveStrength,
         BaseColor, ShadeColor, EmissiveColor,
-        AlphaMode, AlphaCutoff, AlphaToCoverage, IsUnlit,
-        CameraPos, LightDir, ShadowThreshold, ShadowSmoothness, ShadowTintStrength,
-        RimColor, RimIntensity, RimPower,
+        AlphaMode, AlphaCutoff, AlphaToCoverage, IsUnlit, IsMToon,
+        CameraPos, LightDir, LightColor, AmbientColor, SpecularIntensity,
+        ShadowThreshold, ShadowSmoothness, ShadowTintStrength,
+        ShadingShift, ShadingToony, GiEqualization,
+        RimColor, RimIntensity, RimPower, RimLift, RimLightingMix,
         SecondaryRimColor, SecondaryRimIntensity,
-        HalftoneStrength, HalftoneScale, ScanlineStrength, SaturationBoost, Time
+        HalftoneStrength, HalftoneScale, ScanlineStrength, SaturationBoost, SrgbOutput, Time
     ];
 
     public static IReadOnlyList<string> OutlineUniforms { get; } =
     [
         ViewProj, Model, UseSkinning, Bones, ExpressionST,
-        OutlineWidth, BaseTex, OutlineColor, AlphaMode, AlphaCutoff, AlphaToCoverage
+        OutlineWidth, OutlineWidthMode, OutlineLightingMix, ViewportHeight,
+        LightDir, LightColor, BaseTex, BaseColor, OutlineColor, AlphaMode, AlphaCutoff, AlphaToCoverage, SrgbOutput
     ];
 
     public static IReadOnlyList<string> GroundShadowUniforms { get; } =

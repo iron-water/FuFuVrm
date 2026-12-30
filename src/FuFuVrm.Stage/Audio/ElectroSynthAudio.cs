@@ -18,19 +18,20 @@ public enum SynthCue
 /// Default unmuted with an explicit <see cref="IsMuted"/> switch; plays via Win32 winmm on Windows
 /// and degrades safely to a silent no-op on non-Windows platforms.
 /// </summary>
-public sealed class ElectroSynthAudio
+public sealed class ElectroSynthAudio : IDisposable
 {
     private const int SampleRate = 22050;
-    private readonly Dictionary<(SynthCue Cue, int Variant), byte[]> _cache = [];
+    private readonly Dictionary<(SynthCue Cue, int Variant, int VolumeStep), byte[]> _cache = [];
     private GCHandle _pinnedActiveBuffer;
     private readonly object _gate = new();
+    private bool _disposed;
 
     public bool IsMuted { get; set; }
     public float MasterVolume { get; set; } = 0.28f;
 
     public void Play(SynthCue cue, int variant = 0)
     {
-        if (IsMuted || MasterVolume <= 0.001f || !OperatingSystem.IsWindows())
+        if (_disposed || IsMuted || !float.IsFinite(MasterVolume) || MasterVolume <= 0.001f || !OperatingSystem.IsWindows())
             return;
 
         var wav = GetOrGenerate(cue, variant);
@@ -39,15 +40,51 @@ public sealed class ElectroSynthAudio
 
     public byte[] GetOrGenerate(SynthCue cue, int variant = 0)
     {
-        var key = (cue, Math.Clamp(variant, 0, 12));
+        var vol = float.IsFinite(MasterVolume) ? Math.Clamp(MasterVolume, 0f, 1f) : 0f;
+        var volumeStep = (int)MathF.Round(vol * 100f);
+        var key = (cue, Math.Clamp(variant, 0, 12), volumeStep);
         lock (_gate)
         {
             if (!_cache.TryGetValue(key, out var wav))
             {
-                wav = GeneratePcmWav(cue, key.Item2, MasterVolume);
+                wav = GeneratePcmWav(cue, key.Item2, volumeStep / 100f);
                 _cache[key] = wav;
             }
             return wav;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_pinnedActiveBuffer.IsAllocated)
+            {
+                if (OperatingSystem.IsWindows())
+                    PlaySoundW(IntPtr.Zero, IntPtr.Zero, 0);
+                _pinnedActiveBuffer.Free();
+            }
+            _cache.Clear();
+        }
+        GC.SuppressFinalize(this);
+    }
+
+    ~ElectroSynthAudio()
+    {
+        if (_pinnedActiveBuffer.IsAllocated)
+        {
+            try
+            {
+                if (OperatingSystem.IsWindows())
+                    PlaySoundW(IntPtr.Zero, IntPtr.Zero, 0);
+                _pinnedActiveBuffer.Free();
+            }
+            catch
+            {
+                // Best-effort finalizer cleanup.
+            }
         }
     }
 
@@ -56,7 +93,7 @@ public sealed class ElectroSynthAudio
     /// </summary>
     public static byte[] GeneratePcmWav(SynthCue cue, int variant = 0, float volume = 0.28f)
     {
-        volume = Math.Clamp(volume, 0f, 1f);
+        volume = float.IsFinite(volume) ? Math.Clamp(volume, 0f, 1f) : 0f;
         var durationSec = cue switch
         {
             SynthCue.Click => 0.048f,

@@ -205,7 +205,9 @@ function collectModelInfo(gltf, vrm) {
           expressionCustomKeys: Object.keys(rawVrm1.expressions?.custom ?? {}),
           firstPersonAnnotationCount: rawVrm1.firstPerson?.meshAnnotations?.length ?? 0,
           hasSpringBoneExtension: !!ext.VRMC_springBone,
-          hasNodeConstraintExtension: !!ext.VRMC_node_constraint,
+          hasNodeConstraintExtension:
+            !!ext.VRMC_node_constraint ||
+            (raw.nodes || []).some((n) => !!n?.extensions?.VRMC_node_constraint),
         }
       : null,
   };

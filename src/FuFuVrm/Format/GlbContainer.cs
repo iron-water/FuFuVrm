@@ -13,8 +13,15 @@ public static class GlbContainer
     public const uint SupportedVersion = 2;
     public const uint ChunkTypeJson = 0x4E4F534A; // "JSON"
     public const uint ChunkTypeBin = 0x004E4942;  // "BIN\0"
+    public const int DefaultMaxStreamBytes = 512 * 1024 * 1024; // 512 MiB safety cap
 
-    public sealed record GlbChunks(byte[] JsonUtf8, byte[] BinaryBuffer);
+    public sealed record GlbChunks(byte[] JsonUtf8, byte[] BinaryBuffer)
+    {
+        public string Json => Encoding.UTF8.GetString(JsonUtf8).TrimEnd('\0', ' ');
+    }
+
+    public static bool HasGlbMagic(ReadOnlySpan<byte> data) =>
+        data.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(data[0..4]) == MagicGlTf;
 
     public static GlbChunks Read(ReadOnlySpan<byte> data)
     {
@@ -36,6 +43,7 @@ public static class GlbContainer
         byte[]? jsonChunk = null;
         byte[] binChunk = [];
         var offset = 12;
+        var chunkIndex = 0;
         var limit = (int)declaredLength;
 
         while (offset + 8 <= limit)
@@ -47,6 +55,10 @@ public static class GlbContainer
             if (chunkLength > (uint)(limit - offset))
                 throw new InvalidDataException($"GLB chunk overflows file bounds (len={chunkLength}, remaining={limit - offset}).");
 
+            // Per glTF 2.0 §4.4.2.1, chunk 0 must be JSON.
+            if (chunkIndex == 0 && chunkType != ChunkTypeJson)
+                throw new InvalidDataException($"GLB chunk 0 must be JSON (got 0x{chunkType:X8}).");
+
             var slice = data.Slice(offset, (int)chunkLength);
             if (chunkType == ChunkTypeJson && jsonChunk is null)
                 jsonChunk = slice.ToArray();
@@ -54,6 +66,14 @@ public static class GlbContainer
                 binChunk = slice.ToArray();
 
             offset += (int)chunkLength;
+            // Advance past unaligned chunk tail if any non-conforming writer omitted padding.
+            if ((chunkLength & 3u) != 0)
+            {
+                var padded = (offset + 3) & ~3;
+                if (padded <= limit)
+                    offset = padded;
+            }
+            chunkIndex++;
         }
 
         if (jsonChunk is null || jsonChunk.Length == 0)
@@ -62,24 +82,39 @@ public static class GlbContainer
         return new GlbChunks(jsonChunk, binChunk);
     }
 
-    public static GlbChunks Read(Stream stream)
+    public static GlbChunks Read(Stream stream, int maxBytes = DefaultMaxStreamBytes)
     {
+        ArgumentNullException.ThrowIfNull(stream);
+        if (maxBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(maxBytes));
+
         using var ms = new MemoryStream();
-        stream.CopyTo(ms);
-        return Read(ms.ToArray());
+        var buffer = new byte[81920];
+        long total = 0;
+        int read;
+        while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            total += read;
+            if (total > maxBytes)
+                throw new InvalidDataException($"GLB stream exceeds maximum allowed size ({maxBytes} bytes).");
+            ms.Write(buffer, 0, read);
+        }
+
+        return Read(ms.GetBuffer().AsSpan(0, (int)ms.Length));
     }
 
     public static byte[] Write(string jsonText, ReadOnlySpan<byte> binaryBuffer)
     {
+        ArgumentNullException.ThrowIfNull(jsonText);
         var jsonRaw = Encoding.UTF8.GetBytes(jsonText);
         var jsonPad = (4 - (jsonRaw.Length % 4)) % 4;
-        var jsonPaddedLen = jsonRaw.Length + jsonPad;
+        var jsonPaddedLen = checked(jsonRaw.Length + jsonPad);
 
         var hasBin = binaryBuffer.Length > 0;
         var binPad = hasBin ? (4 - (binaryBuffer.Length % 4)) % 4 : 0;
-        var binPaddedLen = binaryBuffer.Length + binPad;
+        var binPaddedLen = hasBin ? checked(binaryBuffer.Length + binPad) : 0;
 
-        var totalLength = 12 + 8 + jsonPaddedLen + (hasBin ? 8 + binPaddedLen : 0);
+        var totalLength = checked(12 + 8 + jsonPaddedLen + (hasBin ? 8 + binPaddedLen : 0));
         var output = new byte[totalLength];
         var span = output.AsSpan();
 

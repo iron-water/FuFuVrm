@@ -31,14 +31,23 @@ internal sealed class GlProcTable
     public const int GL_TEXTURE_2D = 0x0DE1;
     public const int GL_TEXTURE0 = 0x84C0;
     public const int GL_TEXTURE1 = 0x84C1;
+    public const int GL_TEXTURE2 = 0x84C2;
+    public const int GL_TEXTURE3 = 0x84C3;
+    public const int GL_TEXTURE4 = 0x84C4;
     public const int GL_RGBA = 0x1908;
+    public const int GL_SRGB8_ALPHA8 = 0x8C43;
+    public const int GL_UNPACK_ALIGNMENT = 0x0CF5;
+    public const int GL_MAX_TEXTURE_SIZE = 0x0D33;
     public const int GL_TEXTURE_MIN_FILTER = 0x2801;
     public const int GL_TEXTURE_MAG_FILTER = 0x2800;
     public const int GL_TEXTURE_WRAP_S = 0x2802;
     public const int GL_TEXTURE_WRAP_T = 0x2803;
+    public const int GL_NEAREST = 0x2600;
     public const int GL_LINEAR = 0x2601;
     public const int GL_LINEAR_MIPMAP_LINEAR = 0x2703;
     public const int GL_REPEAT = 0x2901;
+    public const int GL_CLAMP_TO_EDGE = 0x812F;
+    public const int GL_MIRRORED_REPEAT = 0x8370;
     public const int GL_ARRAY_BUFFER = 0x8892;
     public const int GL_ELEMENT_ARRAY_BUFFER = 0x8893;
     public const int GL_STATIC_DRAW = 0x88E4;
@@ -70,6 +79,15 @@ internal sealed class GlProcTable
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate void GlGenerateMipmapDelegate(int target);
 
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void GlPixelStoreiDelegate(int pname, int param);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int GlGetErrorDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void GlGetIntegervDelegate(int pname, out int data);
+
     private readonly GlCullFaceDelegate? _cullFace;
     private readonly GlFrontFaceDelegate? _frontFace;
     private readonly GlBlendFuncSeparateDelegate? _blendFuncSeparate;
@@ -78,6 +96,9 @@ internal sealed class GlProcTable
     private readonly GlUniform4fDelegate? _uniform4f;
     private readonly GlBufferSubDataDelegate? _bufferSubData;
     private readonly GlGenerateMipmapDelegate? _generateMipmap;
+    private readonly GlPixelStoreiDelegate? _pixelStorei;
+    private readonly GlGetErrorDelegate? _getError;
+    private readonly GlGetIntegervDelegate? _getIntegerv;
 
     public GlProcTable(GlInterface gl)
     {
@@ -90,6 +111,9 @@ internal sealed class GlProcTable
         _uniform4f = Load<GlUniform4fDelegate>(gl, "glUniform4f");
         _bufferSubData = Load<GlBufferSubDataDelegate>(gl, "glBufferSubData");
         _generateMipmap = Load<GlGenerateMipmapDelegate>(gl, "glGenerateMipmap");
+        _pixelStorei = Load<GlPixelStoreiDelegate>(gl, "glPixelStorei");
+        _getError = Load<GlGetErrorDelegate>(gl, "glGetError");
+        _getIntegerv = Load<GlGetIntegervDelegate>(gl, "glGetIntegerv");
     }
 
     public GlInterface Gl { get; }
@@ -133,6 +157,14 @@ internal sealed class GlProcTable
     public void BufferSubData(int target, nint offset, nint size, nint data) =>
         _bufferSubData?.Invoke(target, offset, size, data);
     public void GenerateMipmap(int target) => _generateMipmap?.Invoke(target);
+    public void PixelStorei(int pname, int param) => _pixelStorei?.Invoke(pname, param);
+    public int GetError() => _getError?.Invoke() ?? 0;
+    public int GetInteger(int pname, int fallback = 0)
+    {
+        if (_getIntegerv is null) return fallback;
+        _getIntegerv(pname, out var value);
+        return value;
+    }
 
     private static T? Load<T>(GlInterface gl, string name) where T : Delegate
     {

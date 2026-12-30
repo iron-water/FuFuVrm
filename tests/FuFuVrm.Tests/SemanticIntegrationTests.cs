@@ -77,7 +77,9 @@ internal static class SemanticIntegrationTests
         Check(pose.GetResolvedExpressionWeight("lookLeft") == 0, "gaze leaked across frames");
         c.LookAtNormalized(-.7f, 0);
         for (var i = 0; i < 30; i++) c.Step(1f / 60f);
-        Check(pose.GetResolvedExpressionWeight("lookRight") > .2f, "live gaze did not use expression-only rig");
+        // With head turning part of the target angle first, residual eye gaze is ~11.3° / 60° ≈ 0.189 (no 142% overshoot).
+        Check(pose.GetResolvedExpressionWeight("lookRight") > .15f,
+            $"live gaze did not use expression-only rig (lookRight={pose.GetResolvedExpressionWeight("lookRight")})");
     }
 
     public static void RestRelativeHips()

@@ -1,34 +1,89 @@
 using System.Buffers.Binary;
 using System.Numerics;
+using System.Text;
 using System.Text.Json;
+using FuFuVrm.MToon;
+using FuFuVrm.Spec;
+using FuFuVrm.SpringBone;
+using FuFuVrm.Textures;
 
 namespace FuFuVrm;
 
 /// <summary>
-/// Loads glTF 2.0 (.glb), VRM 0.x (.vrm), VRM 1.0 (.vrm), and VRM Animation (.vrma) binary files
+/// Loads glTF 2.0 (.glb / .gltf), VRM 0.x (.vrm), VRM 1.0 (.vrm), and VRM Animation (.vrma) files
 /// into <see cref="VrmDocument"/> / <see cref="VrmAnimationClip"/> using only .NET BCL APIs.
 /// </summary>
 public static class VrmLoader
 {
+    public const int DefaultMaxResourceBytes = 256 * 1024 * 1024;
+    private const int MaxAccessorElements = 16_777_216;
+
     public static VrmDocument LoadFromFile(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        var bytes = File.ReadAllBytes(path);
-        return LoadFromBytes(bytes);
+        var fullPath = Path.GetFullPath(path);
+        var bytes = File.ReadAllBytes(fullPath);
+        var baseDir = Path.GetDirectoryName(fullPath);
+        if (GlbContainer.HasGlbMagic(bytes))
+        {
+            var chunks = GlbContainer.Read(bytes);
+            return ParseDocument(chunks.JsonUtf8, chunks.BinaryBuffer, baseDir);
+        }
+
+        // Plain glTF 2.0 JSON (.gltf) support with base-directory-scoped external resource reads.
+        return ParseDocument(StripUtf8Bom(bytes), [], baseDir);
+    }
+
+    public static async Task<VrmDocument> LoadFromFileAsync(string path, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        var fullPath = Path.GetFullPath(path);
+        var bytes = await File.ReadAllBytesAsync(fullPath, cancellationToken).ConfigureAwait(false);
+        var baseDir = Path.GetDirectoryName(fullPath);
+        return await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (GlbContainer.HasGlbMagic(bytes))
+            {
+                var chunks = GlbContainer.Read(bytes);
+                return ParseDocument(chunks.JsonUtf8, chunks.BinaryBuffer, baseDir);
+            }
+            return ParseDocument(StripUtf8Bom(bytes), [], baseDir);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public static VrmDocument LoadFromStream(Stream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);
         var chunks = GlbContainer.Read(stream);
-        return ParseDocument(chunks.JsonUtf8, chunks.BinaryBuffer);
+        return ParseDocument(chunks.JsonUtf8, chunks.BinaryBuffer, null);
+    }
+
+    public static async Task<VrmDocument> LoadFromStreamAsync(Stream stream, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        using var ms = new MemoryStream();
+        var buf = new byte[81920];
+        long total = 0;
+        int read;
+        while ((read = await stream.ReadAsync(buf, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            total += read;
+            if (total > GlbContainer.DefaultMaxStreamBytes)
+                throw new InvalidDataException($"GLB stream exceeds maximum allowed size ({GlbContainer.DefaultMaxStreamBytes} bytes).");
+            ms.Write(buf, 0, read);
+        }
+        return await Task.Run(() => LoadFromBytes(ms.GetBuffer().AsSpan(0, (int)ms.Length)), cancellationToken).ConfigureAwait(false);
     }
 
     public static VrmDocument LoadFromBytes(ReadOnlySpan<byte> bytes)
     {
         var chunks = GlbContainer.Read(bytes);
-        return ParseDocument(chunks.JsonUtf8, chunks.BinaryBuffer);
+        return ParseDocument(chunks.JsonUtf8, chunks.BinaryBuffer, null);
     }
+
+    private static byte[] StripUtf8Bom(byte[] bytes) =>
+        bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? bytes[3..] : bytes;
 
     public static IReadOnlyList<VrmAnimationClip> LoadAnimationsFromBytes(ReadOnlySpan<byte> bytes)
     {
@@ -39,37 +94,44 @@ public static class VrmLoader
     public static IReadOnlyList<VrmAnimationClip> LoadAnimationsFromFile(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        return LoadAnimationsFromBytes(File.ReadAllBytes(path));
+        return LoadAnimationsFromFileCore(path);
     }
 
-    private static VrmDocument ParseDocument(byte[] jsonUtf8, byte[] binBuffer)
+    private static IReadOnlyList<VrmAnimationClip> LoadAnimationsFromFileCore(string path) =>
+        LoadFromFile(path).Animations;
+
+    private static VrmDocument ParseDocument(byte[] jsonUtf8, byte[] binBuffer, string? baseDirectory)
     {
         using var json = JsonDocument.Parse(jsonUtf8);
         var root = json.RootElement;
 
-        var buffers = ParseBuffers(root, binBuffer);
+        var diagnostics = new List<VrmDiagnostic>();
+        var buffers = ParseBuffers(root, binBuffer, baseDirectory, diagnostics);
         var bufferViews = ParseBufferViews(root);
         var accessors = ParseAccessors(root);
-        var reader = new AccessorReader(buffers, bufferViews, accessors);
+        var reader = new AccessorReader(buffers, bufferViews, accessors, diagnostics);
 
-        var textures = ParseTextures(root, buffers, bufferViews);
+        var textures = ParseTextures(root, buffers, bufferViews, baseDirectory, diagnostics);
         var materials = ParseMaterials(root);
-        var meshes = ParseMeshes(root, reader);
-        var nodes = ParseNodes(root);
+        var meshes = ParseMeshes(root, reader, diagnostics);
+        var nodes = ParseNodes(root, diagnostics);
         var rootNodes = ParseSceneRoots(root, nodes);
-        var skins = ParseSkins(root, reader);
+        var skins = ParseSkins(root, reader, nodes.Count, diagnostics);
 
         var humanoid = new Dictionary<HumanoidBone, int>();
         var expressions = new Dictionary<string, VrmExpression>(StringComparer.OrdinalIgnoreCase);
         var colliders = new List<VrmCollider>();
         var springChains = new List<VrmSpringBoneChain>();
-        var diagnostics = new List<VrmDiagnostic>();
+        var firstPersonAnnotations = new List<VrmMeshAnnotation>();
+        var firstPersonBone = -1;
+        var firstPersonOffset = Vector3.Zero;
         var lookAt = new VrmLookAtSpec();
         var spec = VrmSpecVersion.GltfOnly;
         var title = "Untitled";
         var version = string.Empty;
         var author = string.Empty;
         var license = string.Empty;
+        var thumbnailIndex = -1;
         var vrmaHumanoid = new Dictionary<HumanoidBone, int>();
         var vrmaExpressionNodes = new Dictionary<int, List<string>>();
         var vrmaLookAtNode = -1;
@@ -81,23 +143,26 @@ public static class VrmLoader
             if (extensions.TryGetProperty("VRMC_vrm", out var vrm1) && vrm1.ValueKind == JsonValueKind.Object)
             {
                 spec = VrmSpecVersion.Vrm1;
-                ParseVrm1Metadata(vrm1, ref title, ref version, ref author, ref license);
+                ParseVrm1Metadata(vrm1, ref title, ref version, ref author, ref license, ref thumbnailIndex);
                 ParseVrm1Humanoid(vrm1, humanoid, nodes.Count, diagnostics);
                 ParseVrm1Expressions(vrm1, nodes, meshes, materials.Count, expressions, diagnostics);
                 lookAt = ParseVrm1LookAt(vrm1);
-                if (extensions.TryGetProperty("VRMC_springBone", out var spring1))
-                    ParseVrm1SpringBones(spring1, colliders, springChains);
+                ParseVrm1FirstPerson(vrm1, nodes.Count, firstPersonAnnotations);
             }
             else if (extensions.TryGetProperty("VRM", out var vrm0) && vrm0.ValueKind == JsonValueKind.Object)
             {
                 spec = VrmSpecVersion.Vrm0;
-                ParseVrm0Metadata(vrm0, ref title, ref version, ref author, ref license);
+                ParseVrm0Metadata(vrm0, ref title, ref version, ref author, ref license, ref thumbnailIndex);
                 ParseVrm0Humanoid(vrm0, humanoid, nodes.Count, diagnostics);
-                ParseVrm0Expressions(vrm0, meshes, expressions, diagnostics);
-                lookAt = ParseVrm0LookAt(vrm0);
-                ParseVrm0SpringBones(vrm0, nodes, colliders, springChains);
+                ParseVrm0Expressions(vrm0, meshes, materials, expressions, diagnostics);
+                lookAt = ParseVrm0LookAt(vrm0, out firstPersonBone, out firstPersonOffset);
+                ParseVrm0FirstPerson(vrm0, nodes, firstPersonAnnotations);
+                ParseVrm0SpringBones(vrm0, nodes, colliders, springChains, diagnostics);
                 ApplyVrm0MaterialOverrides(vrm0, materials);
             }
+
+            if (extensions.TryGetProperty("VRMC_springBone", out var spring1) && spring1.ValueKind == JsonValueKind.Object)
+                ParseVrm1SpringBones(spring1, nodes.Count, colliders, springChains, diagnostics);
 
             if (extensions.TryGetProperty("VRMC_vrm_animation", out var vrma) && vrma.ValueKind == JsonValueKind.Object)
             {
@@ -126,7 +191,7 @@ public static class VrmLoader
 
         var document = new VrmDocument
         {
-            Metadata = new VrmMetadata(title, version, author, license, spec),
+            Metadata = new VrmMetadata(title, version, author, license, spec) { ThumbnailImageIndex = thumbnailIndex },
             Nodes = nodes,
             RootNodeIndices = rootNodes,
             Meshes = meshes,
@@ -140,6 +205,9 @@ public static class VrmLoader
             LookAt = lookAt,
             Animations = animations,
             NodeConstraints = nodeConstraints,
+            FirstPersonMeshAnnotations = firstPersonAnnotations,
+            FirstPersonBoneIndex = firstPersonBone,
+            FirstPersonBoneOffset = firstPersonOffset,
             Diagnostics = diagnostics,
             VrmaLookAtNodeIndex = vrmaLookAtNode,
             VrmaLookAtOffsetFromHeadBone = vrmaLookAtOffset
@@ -149,7 +217,71 @@ public static class VrmLoader
         return document;
     }
 
-    private static List<byte[]> ParseBuffers(JsonElement root, byte[] binChunk)
+    private static byte[] TryReadUriBytes(string uri, string? baseDirectory, string context, List<VrmDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(uri)) return [];
+        var comma = uri.IndexOf(',');
+        if (uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && comma >= 0)
+        {
+            try
+            {
+                var header = uri[5..comma];
+                var payload = uri[(comma + 1)..];
+                if (header.Contains(";base64", StringComparison.OrdinalIgnoreCase))
+                {
+                    if ((long)payload.Length * 3 / 4 > DefaultMaxResourceBytes)
+                    {
+                        diagnostics.Add(new("resource_too_large", $"{context} data URI exceeds size cap; skipped."));
+                        return [];
+                    }
+                    return Convert.FromBase64String(payload);
+                }
+                return Encoding.UTF8.GetBytes(Uri.UnescapeDataString(payload));
+            }
+            catch (FormatException)
+            {
+                diagnostics.Add(new("invalid_data_uri", $"{context} has malformed data URI payload; skipped."));
+                return [];
+            }
+        }
+
+        if (baseDirectory is null || uri.Contains("://", StringComparison.Ordinal) || Path.IsPathRooted(uri))
+        {
+            diagnostics.Add(new("external_uri_unsupported", $"{context} references external URI '{uri}'; skipped."));
+            return [];
+        }
+
+        try
+        {
+            var root = Path.GetFullPath(baseDirectory);
+            if (!root.EndsWith(Path.DirectorySeparatorChar)) root += Path.DirectorySeparatorChar;
+            var candidate = Path.GetFullPath(Path.Combine(root, Uri.UnescapeDataString(uri)));
+            if (!candidate.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            {
+                diagnostics.Add(new("external_uri_blocked", $"{context} URI '{uri}' escapes base directory; skipped."));
+                return [];
+            }
+            var info = new FileInfo(candidate);
+            if (!info.Exists)
+            {
+                diagnostics.Add(new("external_uri_missing", $"{context} URI '{uri}' not found; skipped."));
+                return [];
+            }
+            if (info.Length > DefaultMaxResourceBytes)
+            {
+                diagnostics.Add(new("resource_too_large", $"{context} URI '{uri}' exceeds size cap; skipped."));
+                return [];
+            }
+            return File.ReadAllBytes(candidate);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or UriFormatException)
+        {
+            diagnostics.Add(new("external_uri_error", $"{context} URI '{uri}' failed to load: {ex.Message}"));
+            return [];
+        }
+    }
+
+    private static List<byte[]> ParseBuffers(JsonElement root, byte[] binChunk, string? baseDirectory, List<VrmDiagnostic> diagnostics)
     {
         var result = new List<byte[]>();
         if (!root.TryGetProperty("buffers", out var arr) || arr.ValueKind != JsonValueKind.Array)
@@ -162,22 +294,11 @@ public static class VrmLoader
         foreach (var item in arr.EnumerateArray())
         {
             if (item.TryGetProperty("uri", out var uriEl) && uriEl.ValueKind == JsonValueKind.String)
-            {
-                var uri = uriEl.GetString() ?? string.Empty;
-                var comma = uri.IndexOf(',');
-                if (uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && comma >= 0)
-                    result.Add(Convert.FromBase64String(uri[(comma + 1)..]));
-                else
-                    result.Add([]);
-            }
+                result.Add(TryReadUriBytes(uriEl.GetString() ?? string.Empty, baseDirectory, $"buffer[{idx}]", diagnostics));
             else if (idx == 0)
-            {
                 result.Add(binChunk);
-            }
             else
-            {
                 result.Add([]);
-            }
             idx++;
         }
         return result;
@@ -256,8 +377,23 @@ public static class VrmLoader
     private static List<VrmTextureImage> ParseTextures(
         JsonElement root,
         List<byte[]> buffers,
-        List<BufferViewInfo> views)
+        List<BufferViewInfo> views,
+        string? baseDirectory,
+        List<VrmDiagnostic> diagnostics)
     {
+        var samplers = new List<VrmTextureSampler>();
+        if (root.TryGetProperty("samplers", out var sampArr) && sampArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var s in sampArr.EnumerateArray())
+            {
+                samplers.Add(new VrmTextureSampler(
+                    GetInt(s, "wrapS", 10497),
+                    GetInt(s, "wrapT", 10497),
+                    GetInt(s, "minFilter", 9987),
+                    GetInt(s, "magFilter", 9729)));
+            }
+        }
+
         var images = new List<VrmTextureImage>();
         if (root.TryGetProperty("images", out var imgArr) && imgArr.ValueKind == JsonValueKind.Array)
         {
@@ -265,34 +401,39 @@ public static class VrmLoader
             foreach (var img in imgArr.EnumerateArray())
             {
                 var name = GetString(img, "name", $"image_{i}");
-                var mime = GetString(img, "mimeType", "image/png");
+                string? declaredMime = img.TryGetProperty("mimeType", out var mimeEl) && mimeEl.ValueKind == JsonValueKind.String
+                    ? mimeEl.GetString()
+                    : null;
+                string? uri = img.TryGetProperty("uri", out var uriEl) && uriEl.ValueKind == JsonValueKind.String
+                    ? uriEl.GetString()
+                    : null;
                 byte[] bytes = [];
 
                 var bvIndex = GetInt(img, "bufferView", -1);
                 if (bvIndex >= 0 && bvIndex < views.Count)
                 {
                     var bv = views[bvIndex];
-                    if (bv.Buffer >= 0 && bv.Buffer < buffers.Count)
+                    if (bv.Buffer >= 0 && bv.Buffer < buffers.Count && bv.ByteOffset >= 0 && bv.ByteLength >= 0)
                     {
                         var buf = buffers[bv.Buffer];
-                        if (bv.ByteOffset >= 0 && bv.ByteOffset + bv.ByteLength <= buf.Length)
+                        if ((long)bv.ByteOffset + bv.ByteLength <= buf.Length)
                             bytes = buf.AsSpan(bv.ByteOffset, bv.ByteLength).ToArray();
+                        else
+                            diagnostics.Add(new("image_buffer_out_of_range", $"image[{i}] bufferView exceeds buffer length; skipped."));
                     }
                 }
-                else if (img.TryGetProperty("uri", out var uriEl) && uriEl.ValueKind == JsonValueKind.String)
+                else if (uri is not null)
                 {
-                    var uri = uriEl.GetString() ?? string.Empty;
-                    var comma = uri.IndexOf(',');
-                    if (uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && comma >= 0)
-                        bytes = Convert.FromBase64String(uri[(comma + 1)..]);
+                    bytes = TryReadUriBytes(uri, baseDirectory, $"image[{i}]", diagnostics);
                 }
 
-                images.Add(new VrmTextureImage { Name = name, MimeType = mime, EncodedBytes = bytes });
+                var mime = GltfImageMime.Resolve(declaredMime, uri) ?? SniffImageMime(bytes) ?? "image/png";
+                images.Add(new VrmTextureImage { Name = name, MimeType = mime, EncodedBytes = bytes, ImageIndex = i });
                 i++;
             }
         }
 
-        // Map glTF textures[] -> source image bytes (preserving glTF texture index addressing).
+        // Map glTF textures[] -> source image bytes (preserving glTF texture index addressing + sampler).
         if (!root.TryGetProperty("textures", out var texArr) || texArr.ValueKind != JsonValueKind.Array)
             return images;
 
@@ -301,13 +442,37 @@ public static class VrmLoader
         foreach (var tex in texArr.EnumerateArray())
         {
             var src = GetInt(tex, "source", -1);
+            var sampIdx = GetInt(tex, "sampler", -1);
+            var sampler = (uint)sampIdx < samplers.Count ? samplers[sampIdx] : new VrmTextureSampler();
             if (src >= 0 && src < images.Count)
-                result.Add(images[src]);
+            {
+                var img = images[src];
+                result.Add(new VrmTextureImage
+                {
+                    Name = img.Name,
+                    MimeType = img.MimeType,
+                    EncodedBytes = img.EncodedBytes,
+                    ImageIndex = img.ImageIndex,
+                    Sampler = sampler
+                });
+            }
             else
-                result.Add(new VrmTextureImage { Name = $"empty_tex_{tIdx}", MimeType = "image/png", EncodedBytes = [] });
+            {
+                result.Add(new VrmTextureImage { Name = $"empty_tex_{tIdx}", MimeType = "image/png", EncodedBytes = [], ImageIndex = -1, Sampler = sampler });
+            }
             tIdx++;
         }
         return result;
+    }
+
+    private static string? SniffImageMime(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) return GltfImageMime.Png;
+        if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) return GltfImageMime.Jpeg;
+        if (bytes.Length >= 12 && bytes[0] == 0xAB && bytes[1] == 0x4B && bytes[2] == 0x54 && bytes[3] == 0x58) return GltfImageMime.Ktx2;
+        if (bytes.Length >= 12 && bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F' &&
+            bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P') return "image/webp";
+        return null;
     }
 
     private static List<VrmMaterial> ParseMaterials(JsonElement root)
@@ -322,20 +487,55 @@ public static class VrmLoader
             var name = GetString(mat, "name", $"material_{idx}");
             var baseColor = Vector4.One;
             var baseTex = -1;
-            var shadeColor = new Vector3(0.62f, 0.70f, 0.84f);
+            var baseTransform = TextureTransformData.Identity;
+            var shadeColor = Vector3.One;
             var shadeTex = -1;
-            var rimColor = new Vector3(0.224f, 0.773f, 0.733f);
-            var rimPower = 3.2f;
-            var outlineWidth = 1.0f;
-            var outlineColor = new Vector3(0.04f, 0.06f, 0.11f);
+            var shadeTransform = TextureTransformData.Identity;
+            var normalTex = -1;
+            var normalScale = 1f;
+            var emissiveTex = -1;
+            var emissiveStrength = 1f;
+            var matcapFactor = Vector3.Zero;
+            var matcapTex = -1;
+            var rimColor = Vector3.Zero;
+            var rimTex = -1;
+            var rimPower = 5.0f;
+            var rimLift = 0f;
+            var rimLightingMix = 0f;
+            var shadingShift = 0f;
+            var shadingShiftTex = -1;
+            var shadingShiftScale = 1f;
+            var shadingToony = 0.9f;
+            var giEqualization = 0.9f;
+            var outlineMode = MToonOutlineWidthMode.None;
+            var outlineWidth = 0f;
+            var outlineTex = -1;
+            var outlineColor = Vector3.Zero;
+            var outlineLightingMix = 0f;
+            var uvAnimMaskTex = -1;
+            var uvScrollX = 0f;
+            var uvScrollY = 0f;
+            var uvRotSpeed = 0f;
             var isUnlit = false;
+            var isMToon = false;
 
             if (mat.TryGetProperty("pbrMetallicRoughness", out var pbr) && pbr.ValueKind == JsonValueKind.Object)
             {
                 baseColor = GetVec4(pbr, "baseColorFactor", Vector4.One);
                 if (pbr.TryGetProperty("baseColorTexture", out var bct) && bct.ValueKind == JsonValueKind.Object)
+                {
                     baseTex = GetInt(bct, "index", -1);
+                    baseTransform = TextureTransform.ReadTextureInfo(bct);
+                }
             }
+
+            if (mat.TryGetProperty("normalTexture", out var nt) && nt.ValueKind == JsonValueKind.Object)
+            {
+                normalTex = GetInt(nt, "index", -1);
+                normalScale = GetFloat(nt, "scale", 1f);
+            }
+            if (mat.TryGetProperty("emissiveTexture", out var et) && et.ValueKind == JsonValueKind.Object)
+                emissiveTex = GetInt(et, "index", -1);
 
             var emissive = GetVec3(mat, "emissiveFactor", Vector3.Zero);
             var alphaModeStr = GetString(mat, "alphaMode", "OPAQUE");
@@ -347,6 +547,7 @@ public static class VrmLoader
             };
             var alphaCutoff = GetFloat(mat, "alphaCutoff", 0.5f);
             var doubleSided = GetBool(mat, "doubleSided", false);
+            var cullMode = doubleSided ? 0 : 2;
             var transparentWithZWrite = false;
             var renderQueue = -1;
 
@@ -355,28 +556,68 @@ public static class VrmLoader
                 if (exts.TryGetProperty("KHR_materials_unlit", out _))
                     isUnlit = true;
 
+                if (exts.TryGetProperty("KHR_materials_emissive_strength", out var es) && es.ValueKind == JsonValueKind.Object)
+                    emissiveStrength = MathF.Max(0f, GetFloat(es, "emissiveStrength", 1f));
+
                 if (exts.TryGetProperty("VRMC_materials_mtoon", out var mtoon) && mtoon.ValueKind == JsonValueKind.Object)
                 {
                     // KHR_materials_unlit is the fallback for implementations without MToon.
                     isUnlit = false;
+                    isMToon = true;
+                    var rawOutlineMode = GetString(mtoon, "outlineWidthMode", "none");
+                    var resolved = MToonRenderSemantics.Resolve(name, new MToonData
+                    {
+                        TransparentWithZWrite = mtoon.TryGetProperty("transparentWithZWrite", out var tz) && tz.ValueKind is JsonValueKind.True or JsonValueKind.False ? tz.GetBoolean() : null,
+                        RenderQueueOffsetNumber = mtoon.TryGetProperty("renderQueueOffsetNumber", out var rq) && rq.ValueKind == JsonValueKind.Number ? GetInt(mtoon, "renderQueueOffsetNumber", 0) : null,
+                        OutlineWidthMode = rawOutlineMode,
+                        OutlineWidthFactor = GetFloat(mtoon, "outlineWidthFactor", 0f),
+                    }, alphaModeStr.ToUpperInvariant(), doubleSided);
+
                     if (alphaMode == VrmAlphaMode.Blend)
                     {
-                        transparentWithZWrite = GetBool(mtoon, "transparentWithZWrite", false);
-                        var offset = GetInt(mtoon, "renderQueueOffsetNumber", 0);
-                        renderQueue = transparentWithZWrite ? 2501 + Math.Clamp(offset, 0, 9) : 3000 + Math.Clamp(offset, -9, 0);
+                        transparentWithZWrite = resolved.TransparentWithZWriteMode == MToonTransparentWithZWriteMode.On;
+                        renderQueue = resolved.RenderQueue;
                     }
                     shadeColor = GetVec3(mtoon, "shadeColorFactor", Vector3.One);
                     if (mtoon.TryGetProperty("shadeMultiplyTexture", out var smt) && smt.ValueKind == JsonValueKind.Object)
+                    {
                         shadeTex = GetInt(smt, "index", -1);
-                    var parametricRim = GetVec3(mtoon, "parametricRimColorFactor", Vector3.Zero);
-                    if (parametricRim.LengthSquared() > 1e-5f)
-                        rimColor = parametricRim;
-                    rimPower = GetFloat(mtoon, "parametricRimFresnelPowerFactor", rimPower);
-                    var outlineMode = GetString(mtoon, "outlineWidthMode", "none");
-                    outlineWidth = outlineMode.Equals("none", StringComparison.OrdinalIgnoreCase)
-                        ? 0f
-                        : Math.Clamp(GetFloat(mtoon, "outlineWidthFactor", 0.005f) * 200f, 0.25f, 3.0f);
-                    outlineColor = GetVec3(mtoon, "outlineColorFactor", outlineColor);
+                        shadeTransform = TextureTransform.ReadTextureInfo(smt);
+                    }
+                    shadingShift = GetFloat(mtoon, "shadingShiftFactor", 0f);
+                    if (mtoon.TryGetProperty("shadingShiftTexture", out var sst) && sst.ValueKind == JsonValueKind.Object)
+                    {
+                        shadingShiftTex = GetInt(sst, "index", -1);
+                        shadingShiftScale = GetFloat(sst, "scale", 1f);
+                    }
+                    shadingToony = Math.Clamp(GetFloat(mtoon, "shadingToonyFactor", 0.9f), 0f, 1f);
+                    giEqualization = Math.Clamp(GetFloat(mtoon, "giEqualizationFactor", 0.9f), 0f, 1f);
+                    matcapFactor = GetVec3(mtoon, "matcapFactor", Vector3.Zero);
+                    if (mtoon.TryGetProperty("matcapTexture", out var mct) && mct.ValueKind == JsonValueKind.Object)
+                        matcapTex = GetInt(mct, "index", -1);
+
+                    // Respect authored (0,0,0) rim color — do NOT replace black with cyan.
+                    if (mtoon.TryGetProperty("parametricRimColorFactor", out _))
+                        rimColor = GetVec3(mtoon, "parametricRimColorFactor", Vector3.Zero);
+                    if (mtoon.TryGetProperty("rimMultiplyTexture", out var rmt) && rmt.ValueKind == JsonValueKind.Object)
+                        rimTex = GetInt(rmt, "index", -1);
+                    rimPower = MathF.Max(0f, GetFloat(mtoon, "parametricRimFresnelPowerFactor", rimPower));
+                    rimLift = GetFloat(mtoon, "parametricRimLiftFactor", 0f);
+                    rimLightingMix = Math.Clamp(GetFloat(mtoon, "rimLightingMixFactor", 0f), 0f, 1f);
+
+                    outlineMode = resolved.OutlineWidth.Mode;
+                    outlineWidth = outlineMode == MToonOutlineWidthMode.None ? 0f : MathF.Max(0f, GetFloat(mtoon, "outlineWidthFactor", 0f));
+                    if (mtoon.TryGetProperty("outlineWidthMultiplyTexture", out var owt) && owt.ValueKind == JsonValueKind.Object)
+                        outlineTex = GetInt(owt, "index", -1);
+                    if (mtoon.TryGetProperty("outlineColorFactor", out _))
+                        outlineColor = GetVec3(mtoon, "outlineColorFactor", Vector3.Zero);
+                    outlineLightingMix = Math.Clamp(GetFloat(mtoon, "outlineLightingMixFactor", 0f), 0f, 1f);
+
+                    if (mtoon.TryGetProperty("uvAnimationMaskTexture", out var uamt) && uamt.ValueKind == JsonValueKind.Object)
+                        uvAnimMaskTex = GetInt(uamt, "index", -1);
+                    uvScrollX = GetFloat(mtoon, "uvAnimationScrollXSpeedFactor", 0f);
+                    uvScrollY = GetFloat(mtoon, "uvAnimationScrollYSpeedFactor", 0f);
+                    uvRotSpeed = GetFloat(mtoon, "uvAnimationRotationSpeedFactor", 0f);
                 }
             }
 
@@ -386,18 +627,43 @@ public static class VrmLoader
                 BaseColorFactor = baseColor,
                 ShadeColorFactor = shadeColor,
                 EmissiveFactor = emissive,
+                EmissiveStrength = emissiveStrength,
+                MatcapFactor = matcapFactor,
                 RimColorFactor = rimColor,
                 RimPower = rimPower,
+                ParametricRimLiftFactor = rimLift,
+                RimLightingMixFactor = rimLightingMix,
+                ShadingShiftFactor = shadingShift,
+                ShadingShiftTextureScale = shadingShiftScale,
+                ShadingToonyFactor = shadingToony,
+                GiEqualizationFactor = giEqualization,
+                OutlineWidthMode = outlineMode,
                 OutlineWidth = outlineWidth,
                 OutlineColor = outlineColor,
+                OutlineLightingMixFactor = outlineLightingMix,
                 BaseColorTextureIndex = baseTex,
                 ShadeTextureIndex = shadeTex,
+                NormalTextureIndex = normalTex,
+                NormalScale = normalScale,
+                EmissiveTextureIndex = emissiveTex,
+                MatcapTextureIndex = matcapTex,
+                RimMultiplyTextureIndex = rimTex,
+                ShadingShiftTextureIndex = shadingShiftTex,
+                OutlineWidthMultiplyTextureIndex = outlineTex,
+                UvAnimationMaskTextureIndex = uvAnimMaskTex,
+                UvAnimationScrollXSpeed = uvScrollX,
+                UvAnimationScrollYSpeed = uvScrollY,
+                UvAnimationRotationSpeed = uvRotSpeed,
+                BaseTextureTransform = baseTransform,
+                ShadeTextureTransform = shadeTransform,
                 AlphaMode = alphaMode,
                 AlphaCutoff = alphaCutoff,
                 TransparentWithZWrite = transparentWithZWrite,
                 RenderQueue = renderQueue,
                 DoubleSided = doubleSided,
-                IsUnlit = isUnlit
+                CullMode = cullMode,
+                IsUnlit = isUnlit,
+                IsMToon = isMToon
             });
             idx++;
         }
@@ -414,32 +680,94 @@ public static class VrmLoader
         {
             if (idx >= materials.Count) break;
             var existing = materials[idx];
+            var baseColor = existing.BaseColorFactor;
             var shade = existing.ShadeColorFactor;
+            var emissive = existing.EmissiveFactor;
             var rim = existing.RimColorFactor;
             var outlineColor = existing.OutlineColor;
+            var outlineMode = existing.OutlineWidthMode;
             var outlineWidth = existing.OutlineWidth;
+            var outlineLightingMix = existing.OutlineLightingMixFactor;
             var rimPower = existing.RimPower;
-            var shadeTex = existing.ShadeTextureIndex;
+            var rimLift = existing.ParametricRimLiftFactor;
+            var rimLightingMix = existing.RimLightingMixFactor;
+            var shadingShift = existing.ShadingShiftFactor;
+            var shadingToony = existing.ShadingToonyFactor;
+            var receiveShadowRate = existing.ReceiveShadowRate;
+            var shadingGradeRate = existing.ShadingGradeRate;
+            var lightColorAtten = existing.LightColorAttenuation;
+            var indirectIntensity = existing.IndirectLightIntensity;
+            var normalScale = existing.NormalScale;
+            var alphaCutoff = existing.AlphaCutoff;
+            var cullMode = existing.CullMode;
             var baseTex = existing.BaseColorTextureIndex;
+            var shadeTex = existing.ShadeTextureIndex;
+            var normalTex = existing.NormalTextureIndex;
+            var emissiveTex = existing.EmissiveTextureIndex;
+            var matcapTex = existing.MatcapTextureIndex;
+            var matcapFactor = existing.MatcapFactor;
+            var rimTex = existing.RimMultiplyTextureIndex;
+            var outlineTex = existing.OutlineWidthMultiplyTextureIndex;
+            var uvMaskTex = existing.UvAnimationMaskTextureIndex;
+            var uvScrollX = existing.UvAnimationScrollXSpeed;
+            var uvScrollY = existing.UvAnimationScrollYSpeed;
+            var uvRotSpeed = existing.UvAnimationRotationSpeed;
+
             var shader = GetString(mp, "shader", "");
             var alphaMode = existing.AlphaMode;
+            var isUnlit = existing.IsUnlit;
+            var isMToon = existing.IsMToon || shader == "VRM/MToon";
             var transparentWithZWrite = shader == "VRM/UnlitTransparentZWrite";
-            if (transparentWithZWrite || shader == "VRM/UnlitTransparent") alphaMode = VrmAlphaMode.Blend;
+            switch (shader)
+            {
+                case "VRM/UnlitTexture":
+                    isUnlit = true;
+                    alphaMode = VrmAlphaMode.Opaque;
+                    break;
+                case "VRM/UnlitCutout":
+                    isUnlit = true;
+                    alphaMode = VrmAlphaMode.Mask;
+                    break;
+                case "VRM/UnlitTransparent":
+                    isUnlit = true;
+                    alphaMode = VrmAlphaMode.Blend;
+                    break;
+                case "VRM/UnlitTransparentZWrite":
+                    isUnlit = true;
+                    alphaMode = VrmAlphaMode.Blend;
+                    transparentWithZWrite = true;
+                    break;
+                case "VRM/MToon":
+                    isUnlit = false;
+                    break;
+            }
+
             if (mp.TryGetProperty("textureProperties", out var tex) && tex.ValueKind == JsonValueKind.Object)
             {
-                shadeTex = GetInt(tex, "_ShadeTexture", shadeTex);
                 baseTex = GetInt(tex, "_MainTex", baseTex);
+                shadeTex = GetInt(tex, "_ShadeTexture", shadeTex);
+                normalTex = GetInt(tex, "_BumpMap", normalTex);
+                emissiveTex = GetInt(tex, "_EmissionMap", emissiveTex);
+                if (tex.TryGetProperty("_SphereAdd", out _))
+                {
+                    matcapTex = GetInt(tex, "_SphereAdd", matcapTex);
+                    if (matcapTex >= 0 && matcapFactor == Vector3.Zero) matcapFactor = Vector3.One;
+                }
+                rimTex = GetInt(tex, "_RimTexture", rimTex);
+                outlineTex = GetInt(tex, "_OutlineWidthTexture", outlineTex);
+                uvMaskTex = GetInt(tex, "_UvAnimMaskTexture", uvMaskTex);
             }
 
             if (mp.TryGetProperty("vectorProperties", out var vecs) && vecs.ValueKind == JsonValueKind.Object)
             {
+                if (vecs.TryGetProperty("_Color", out _))
+                    baseColor = GetVec4(vecs, "_Color", baseColor);
                 if (vecs.TryGetProperty("_ShadeColor", out _))
                     shade = GetVec3(vecs, "_ShadeColor", shade);
+                if (vecs.TryGetProperty("_EmissionColor", out _))
+                    emissive = GetVec3(vecs, "_EmissionColor", emissive);
                 if (vecs.TryGetProperty("_RimColor", out _))
-                {
-                    var rc = GetVec3(vecs, "_RimColor", Vector3.Zero);
-                    if (rc.LengthSquared() > 1e-5f) rim = rc;
-                }
+                    rim = GetVec3(vecs, "_RimColor", Vector3.Zero); // Respect explicit black (0,0,0)
                 if (vecs.TryGetProperty("_OutlineColor", out _))
                     outlineColor = GetVec3(vecs, "_OutlineColor", outlineColor);
             }
@@ -448,45 +776,118 @@ public static class VrmLoader
             {
                 if (shader == "VRM/MToon")
                 {
-                    // VRM 0.x mode 3 is alpha blending with depth writes, not MASK or OPAQUE.
+                    // VRM 0.x: 0 = Opaque, 1 = Cutout (Mask), 2 = Transparent, 3 = TransparentWithZWrite.
                     var mode = GetFloat(floats, "_BlendMode", -1f);
-                    if (mode is 2f or 3f) alphaMode = VrmAlphaMode.Blend;
+                    alphaMode = mode switch
+                    {
+                        0f => VrmAlphaMode.Opaque,
+                        1f => VrmAlphaMode.Mask,
+                        2f or 3f => VrmAlphaMode.Blend,
+                        _ => alphaMode
+                    };
                     transparentWithZWrite = alphaMode == VrmAlphaMode.Blend &&
                         GetFloat(floats, "_ZWrite", mode == 3f ? 1f : 0f) > .5f;
                 }
-                var outlineMode = GetFloat(floats, "_OutlineWidthMode", 1f);
-                if (outlineMode < 0.5f)
-                    outlineWidth = 0f;
-                else if (floats.TryGetProperty("_OutlineWidth", out _))
-                    outlineWidth = Math.Clamp(GetFloat(floats, "_OutlineWidth", 0.5f) * 2f, 0.25f, 3.0f);
+                if (floats.TryGetProperty("_Cutoff", out _))
+                    alphaCutoff = Math.Clamp(GetFloat(floats, "_Cutoff", alphaCutoff), 0f, 1f);
+                if (floats.TryGetProperty("_CullMode", out _))
+                    cullMode = (int)Math.Clamp(MathF.Round(GetFloat(floats, "_CullMode", cullMode)), 0f, 2f);
+                if (floats.TryGetProperty("_BumpScale", out _))
+                    normalScale = GetFloat(floats, "_BumpScale", normalScale);
+                if (floats.TryGetProperty("_ShadeShift", out _))
+                    shadingShift = GetFloat(floats, "_ShadeShift", shadingShift);
+                if (floats.TryGetProperty("_ShadeToony", out _))
+                    shadingToony = Math.Clamp(GetFloat(floats, "_ShadeToony", shadingToony), 0f, 1f);
+                if (floats.TryGetProperty("_ReceiveShadowRate", out _))
+                    receiveShadowRate = Math.Clamp(GetFloat(floats, "_ReceiveShadowRate", receiveShadowRate), 0f, 1f);
+                if (floats.TryGetProperty("_ShadingGradeRate", out _))
+                    shadingGradeRate = Math.Clamp(GetFloat(floats, "_ShadingGradeRate", shadingGradeRate), 0f, 1f);
+                if (floats.TryGetProperty("_LightColorAttenuation", out _))
+                    lightColorAtten = Math.Clamp(GetFloat(floats, "_LightColorAttenuation", lightColorAtten), 0f, 1f);
+                if (floats.TryGetProperty("_IndirectLightIntensity", out _))
+                    indirectIntensity = Math.Clamp(GetFloat(floats, "_IndirectLightIntensity", indirectIntensity), 0f, 1f);
                 if (floats.TryGetProperty("_RimFresnelPower", out _))
-                    rimPower = Math.Clamp(GetFloat(floats, "_RimFresnelPower", rimPower), 0.5f, 16f);
+                    rimPower = MathF.Max(0f, GetFloat(floats, "_RimFresnelPower", rimPower));
+                if (floats.TryGetProperty("_RimLift", out _))
+                    rimLift = GetFloat(floats, "_RimLift", rimLift);
+                if (floats.TryGetProperty("_RimLightingMix", out _))
+                    rimLightingMix = Math.Clamp(GetFloat(floats, "_RimLightingMix", rimLightingMix), 0f, 1f);
+                if (floats.TryGetProperty("_OutlineLightingMix", out _))
+                    outlineLightingMix = Math.Clamp(GetFloat(floats, "_OutlineLightingMix", outlineLightingMix), 0f, 1f);
+                if (floats.TryGetProperty("_UvAnimScrollX", out _))
+                    uvScrollX = GetFloat(floats, "_UvAnimScrollX", uvScrollX);
+                if (floats.TryGetProperty("_UvAnimScrollY", out _))
+                    uvScrollY = GetFloat(floats, "_UvAnimScrollY", uvScrollY);
+                if (floats.TryGetProperty("_UvAnimRotation", out _))
+                    uvRotSpeed = GetFloat(floats, "_UvAnimRotation", uvRotSpeed);
+
+                if (isMToon)
+                {
+                    var rawOutlineMode = (int)MathF.Round(GetFloat(floats, "_OutlineWidthMode", 0f));
+                    outlineMode = rawOutlineMode switch
+                    {
+                        1 => MToonOutlineWidthMode.WorldCoordinates,
+                        2 => MToonOutlineWidthMode.ScreenCoordinates,
+                        _ => MToonOutlineWidthMode.None
+                    };
+                    var converted = MToonOutlineWidth.FromVrm0(outlineMode, MathF.Max(0f, GetFloat(floats, "_OutlineWidth", 0f)));
+                    outlineWidth = converted.Factor;
+                }
             }
 
             materials[idx] = new VrmMaterial
             {
                 Name = existing.Name,
-                BaseColorFactor = existing.BaseColorFactor,
+                BaseColorFactor = baseColor,
                 ShadeColorFactor = shade,
-                EmissiveFactor = existing.EmissiveFactor,
+                EmissiveFactor = emissive,
+                EmissiveStrength = existing.EmissiveStrength,
+                MatcapFactor = matcapFactor,
                 RimColorFactor = rim,
                 RimPower = rimPower,
+                ParametricRimLiftFactor = rimLift,
+                RimLightingMixFactor = rimLightingMix,
+                ShadingShiftFactor = shadingShift,
+                ShadingShiftTextureScale = existing.ShadingShiftTextureScale,
+                ShadingToonyFactor = shadingToony,
+                GiEqualizationFactor = existing.GiEqualizationFactor,
+                OutlineWidthMode = outlineMode,
                 OutlineWidth = outlineWidth,
                 OutlineColor = outlineColor,
+                OutlineLightingMixFactor = outlineLightingMix,
                 BaseColorTextureIndex = baseTex,
                 ShadeTextureIndex = shadeTex,
+                NormalTextureIndex = normalTex,
+                NormalScale = normalScale,
+                EmissiveTextureIndex = emissiveTex,
+                MatcapTextureIndex = matcapTex,
+                RimMultiplyTextureIndex = rimTex,
+                ShadingShiftTextureIndex = existing.ShadingShiftTextureIndex,
+                OutlineWidthMultiplyTextureIndex = outlineTex,
+                UvAnimationMaskTextureIndex = uvMaskTex,
+                UvAnimationScrollXSpeed = uvScrollX,
+                UvAnimationScrollYSpeed = uvScrollY,
+                UvAnimationRotationSpeed = uvRotSpeed,
+                BaseTextureTransform = existing.BaseTextureTransform,
+                ShadeTextureTransform = existing.ShadeTextureTransform,
                 AlphaMode = alphaMode,
-                AlphaCutoff = existing.AlphaCutoff,
+                AlphaCutoff = alphaCutoff,
                 TransparentWithZWrite = transparentWithZWrite,
                 RenderQueue = alphaMode == VrmAlphaMode.Blend ? GetInt(mp, "renderQueue", -1) : -1,
-                DoubleSided = existing.DoubleSided,
-                IsUnlit = existing.IsUnlit && shader != "VRM/MToon"
+                DoubleSided = cullMode == 0,
+                CullMode = cullMode,
+                IsUnlit = isUnlit,
+                IsMToon = isMToon,
+                ReceiveShadowRate = receiveShadowRate,
+                ShadingGradeRate = shadingGradeRate,
+                LightColorAttenuation = lightColorAtten,
+                IndirectLightIntensity = indirectIntensity
             };
             idx++;
         }
     }
 
-    private static List<VrmMesh> ParseMeshes(JsonElement root, AccessorReader reader)
+    private static List<VrmMesh> ParseMeshes(JsonElement root, AccessorReader reader, List<VrmDiagnostic> diagnostics)
     {
         var result = new List<VrmMesh>();
         if (!root.TryGetProperty("meshes", out var arr) || arr.ValueKind != JsonValueKind.Array)
@@ -503,7 +904,7 @@ public static class VrmLoader
                 extras.TryGetProperty("targetNames", out var tn) &&
                 tn.ValueKind == JsonValueKind.Array)
             {
-                targetNames = tn.EnumerateArray().Select(e => e.GetString() ?? string.Empty).ToArray();
+                targetNames = tn.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() ?? string.Empty : string.Empty).ToArray();
             }
 
             var primitives = new List<VrmPrimitive>();
@@ -513,6 +914,14 @@ public static class VrmLoader
                 {
                     if (!primEl.TryGetProperty("attributes", out var attrs) || attrs.ValueKind != JsonValueKind.Object)
                         continue;
+
+                    var mode = GetInt(primEl, "mode", 4);
+                    if (mode != 4)
+                    {
+                        diagnostics.Add(new("unsupported_primitive_mode",
+                            $"Mesh '{name}' primitive uses glTF mode {mode} (only TRIANGLES=4 is fully rasterized).",
+                            VrmDiagnosticLevel.Info));
+                    }
 
                     var posAcc = GetInt(attrs, "POSITION", -1);
                     if (posAcc < 0) continue;
@@ -526,6 +935,15 @@ public static class VrmLoader
                     if (indicesAcc >= 0)
                     {
                         indices = reader.ReadIndices(indicesAcc);
+                        for (var i = 0; i < indices.Length; i++)
+                        {
+                            if (indices[i] >= (uint)vCount)
+                            {
+                                diagnostics.Add(new("mesh_index_out_of_range",
+                                    $"Mesh '{name}' primitive has index {indices[i]} >= vertex count {vCount}; clamped to 0."));
+                                indices[i] = 0;
+                            }
+                        }
                     }
                     else
                     {
@@ -534,26 +952,38 @@ public static class VrmLoader
                     }
 
                     var normAcc = GetInt(attrs, "NORMAL", -1);
-                    var normals = normAcc >= 0 ? reader.ReadVec3(normAcc) : ComputeSmoothNormals(positions, indices);
+                    var normals = normAcc >= 0 ? FitLength(reader.ReadVec3(normAcc), vCount, Vector3.UnitY)
+                        : mode == 4 ? ComputeSmoothNormals(positions, indices) : new Vector3[vCount];
+
+                    var tanAcc = GetInt(attrs, "TANGENT", -1);
+                    var tangents = tanAcc >= 0 ? FitLength(reader.ReadVec4(tanAcc), vCount, new Vector4(1f, 0f, 0f, 1f)) : null;
 
                     var uvAcc = GetInt(attrs, "TEXCOORD_0", -1);
-                    var texCoords = uvAcc >= 0 ? reader.ReadVec2(uvAcc) : new Vector2[vCount];
+                    var texCoords = uvAcc >= 0 ? FitLength(reader.ReadVec2(uvAcc), vCount, Vector2.Zero) : new Vector2[vCount];
+
+                    var uv1Acc = GetInt(attrs, "TEXCOORD_1", -1);
+                    var texCoords1 = uv1Acc >= 0 ? FitLength(reader.ReadVec2(uv1Acc), vCount, Vector2.Zero) : null;
 
                     var colAcc = GetInt(attrs, "COLOR_0", -1);
-                    var colors = colAcc >= 0 ? reader.ReadColorVec4(colAcc) : null;
+                    var colors = colAcc >= 0 ? FitLength(reader.ReadColorVec4(colAcc), vCount, Vector4.One) : null;
 
                     var jointAcc = GetInt(attrs, "JOINTS_0", -1);
                     var weightAcc = GetInt(attrs, "WEIGHTS_0", -1);
-                    var jointIndices = jointAcc >= 0 ? reader.ReadJoints4(jointAcc) : new ushort[vCount * 4];
+                    var jointIndices = new ushort[vCount * 4];
+                    if (jointAcc >= 0)
+                    {
+                        var readJoints = reader.ReadJoints4(jointAcc);
+                        Array.Copy(readJoints, jointIndices, Math.Min(readJoints.Length, jointIndices.Length));
+                    }
                     Vector4[] jointWeights;
                     if (weightAcc >= 0)
                     {
-                        jointWeights = reader.ReadVec4(weightAcc);
+                        jointWeights = FitLength(reader.ReadVec4(weightAcc), vCount, new Vector4(1f, 0f, 0f, 0f));
                         for (var i = 0; i < jointWeights.Length; i++)
                         {
-                            var w = jointWeights[i];
+                            var w = Vector4.Max(jointWeights[i], Vector4.Zero);
                             var sum = w.X + w.Y + w.Z + w.W;
-                            jointWeights[i] = sum > 1e-6f ? w / sum : new Vector4(1f, 0f, 0f, 0f);
+                            jointWeights[i] = sum > 1e-6f && float.IsFinite(sum) ? w / sum : new Vector4(1f, 0f, 0f, 0f);
                         }
                     }
                     else
@@ -570,14 +1000,17 @@ public static class VrmLoader
                         {
                             var tPosAcc = GetInt(target, "POSITION", -1);
                             var tNormAcc = GetInt(target, "NORMAL", -1);
-                            var tPos = tPosAcc >= 0 ? reader.ReadVec3(tPosAcc) : new Vector3[vCount];
-                            var tNorm = tNormAcc >= 0 ? reader.ReadVec3(tNormAcc) : null;
+                            var tTanAcc = GetInt(target, "TANGENT", -1);
+                            var tPos = tPosAcc >= 0 ? FitLength(reader.ReadVec3(tPosAcc), vCount, Vector3.Zero) : new Vector3[vCount];
+                            var tNorm = tNormAcc >= 0 ? FitLength(reader.ReadVec3(tNormAcc), vCount, Vector3.Zero) : null;
+                            var tTan = tTanAcc >= 0 ? FitLength(reader.ReadVec3(tTanAcc), vCount, Vector3.Zero) : null;
                             var tName = tIdx < targetNames.Length ? targetNames[tIdx] : $"target_{tIdx}";
                             morphTargets.Add(new VrmMorphTarget
                             {
                                 Name = tName,
                                 PositionDeltas = tPos,
-                                NormalDeltas = tNorm
+                                NormalDeltas = tNorm,
+                                TangentDeltas = tTan
                             });
                             tIdx++;
                         }
@@ -588,10 +1021,13 @@ public static class VrmLoader
                         Positions = positions,
                         Normals = normals,
                         TexCoords = texCoords,
+                        TexCoords1 = texCoords1,
+                        Tangents = tangents,
                         Colors = colors,
                         JointIndices = jointIndices,
                         JointWeights = jointWeights,
                         Indices = indices,
+                        TopologyMode = mode,
                         MaterialIndex = GetInt(primEl, "material", -1),
                         MorphTargets = morphTargets
                     });
@@ -610,7 +1046,17 @@ public static class VrmLoader
         return result;
     }
 
-    private static List<VrmNode> ParseNodes(JsonElement root)
+    private static T[] FitLength<T>(T[] source, int length, T fill)
+    {
+        if (source.Length == length) return source;
+        var result = new T[length];
+        var copy = Math.Min(source.Length, length);
+        Array.Copy(source, result, copy);
+        for (var i = copy; i < length; i++) result[i] = fill;
+        return result;
+    }
+
+    private static List<VrmNode> ParseNodes(JsonElement root, List<VrmDiagnostic> diagnostics)
     {
         var nodes = new List<VrmNode>();
         if (!root.TryGetProperty("nodes", out var arr) || arr.ValueKind != JsonValueKind.Array)
@@ -626,11 +1072,20 @@ public static class VrmLoader
             if (nodeEl.TryGetProperty("matrix", out var matEl) && matEl.ValueKind == JsonValueKind.Array)
             {
                 var m = ReadMatrixFromJsonArray(matEl);
-                if (Matrix4x4.Decompose(m, out var ds, out var dr, out var dt))
+                if (Matrix4x4.Decompose(m, out var ds, out var dr, out var dt) && VrmMath.IsFinite(dt) && VrmMath.IsFinite(ds))
                 {
                     translation = dt;
                     rotation = VrmMath.SafeNormalize(dr);
                     scale = ds;
+                }
+                else
+                {
+                    diagnostics.Add(new("node_matrix_decompose_failed",
+                        $"Node {idx} matrix could not be cleanly decomposed into TRS; using orthonormal basis.",
+                        VrmDiagnosticLevel.Warning, idx));
+                    translation = VrmMath.ExtractTranslation(m);
+                    rotation = VrmMath.ExtractRotation(m);
+                    scale = VrmMath.ExtractLossyScale(m);
                 }
             }
             else
@@ -661,7 +1116,11 @@ public static class VrmLoader
             foreach (var child in nodes[i].Children)
             {
                 if (child >= 0 && child < nodes.Count)
+                {
+                    if (nodes[child].ParentIndex >= 0 && nodes[child].ParentIndex != i)
+                        diagnostics.Add(new("node_multiple_parents", $"Node {child} is referenced as child of both {nodes[child].ParentIndex} and {i}.", VrmDiagnosticLevel.Warning, child));
                     nodes[child].ParentIndex = i;
+                }
             }
         }
 
@@ -693,7 +1152,7 @@ public static class VrmLoader
         return orphanRoots.ToArray();
     }
 
-    private static List<VrmSkin> ParseSkins(JsonElement root, AccessorReader reader)
+    private static List<VrmSkin> ParseSkins(JsonElement root, AccessorReader reader, int nodeCount, List<VrmDiagnostic> diagnostics)
     {
         var skins = new List<VrmSkin>();
         if (!root.TryGetProperty("skins", out var arr) || arr.ValueKind != JsonValueKind.Array)
@@ -703,11 +1162,25 @@ public static class VrmLoader
         foreach (var skinEl in arr.EnumerateArray())
         {
             var joints = GetIntArray(skinEl, "joints");
+            foreach (var j in joints)
+            {
+                if ((uint)j >= (uint)nodeCount)
+                    diagnostics.Add(new("skin_joint_out_of_range", $"Skin {idx} references joint node {j} outside {nodeCount} nodes."));
+            }
             var ibmAcc = GetInt(skinEl, "inverseBindMatrices", -1);
             Matrix4x4[] ibms;
             if (ibmAcc >= 0)
             {
-                ibms = reader.ReadMat4(ibmAcc);
+                var readIbms = reader.ReadMat4(ibmAcc);
+                if (readIbms.Length != joints.Length)
+                {
+                    diagnostics.Add(new("skin_ibm_count_mismatch", $"Skin {idx} has {readIbms.Length} inverseBindMatrices for {joints.Length} joints."));
+                    ibms = FitLength(readIbms, joints.Length, Matrix4x4.Identity);
+                }
+                else
+                {
+                    ibms = readIbms;
+                }
             }
             else
             {
@@ -727,23 +1200,25 @@ public static class VrmLoader
         return skins;
     }
 
-    private static void ParseVrm0Metadata(JsonElement vrm0, ref string title, ref string version, ref string author, ref string license)
+    private static void ParseVrm0Metadata(JsonElement vrm0, ref string title, ref string version, ref string author, ref string license, ref int thumbnailIndex)
     {
         if (!vrm0.TryGetProperty("meta", out var meta) || meta.ValueKind != JsonValueKind.Object) return;
         title = GetString(meta, "title", title);
         version = GetString(meta, "version", version);
         author = GetString(meta, "author", author);
         license = GetString(meta, "licenseName", license);
+        thumbnailIndex = GetInt(meta, "texture", thumbnailIndex);
     }
 
-    private static void ParseVrm1Metadata(JsonElement vrm1, ref string title, ref string version, ref string author, ref string license)
+    private static void ParseVrm1Metadata(JsonElement vrm1, ref string title, ref string version, ref string author, ref string license, ref int thumbnailIndex)
     {
         if (!vrm1.TryGetProperty("meta", out var meta) || meta.ValueKind != JsonValueKind.Object) return;
         title = GetString(meta, "name", title);
         version = GetString(meta, "version", version);
         if (meta.TryGetProperty("authors", out var authors) && authors.ValueKind == JsonValueKind.Array)
-            author = string.Join(", ", authors.EnumerateArray().Select(a => a.GetString()).Where(s => !string.IsNullOrWhiteSpace(s)));
+            author = string.Join(", ", authors.EnumerateArray().Where(a => a.ValueKind == JsonValueKind.String).Select(a => a.GetString()).Where(s => !string.IsNullOrWhiteSpace(s)));
         license = GetString(meta, "licenseUrl", GetString(meta, "commercialUsage", license));
+        thumbnailIndex = GetInt(meta, "thumbnailImage", thumbnailIndex);
     }
 
     private static void ParseVrm0Humanoid(JsonElement vrm0, Dictionary<HumanoidBone, int> map, int nodeCount, List<VrmDiagnostic> diagnostics)
@@ -779,18 +1254,8 @@ public static class VrmLoader
         }
     }
 
-    private static bool TryParseVrm0HumanoidBone(string name, out HumanoidBone bone)
-    {
-        // VRM 0.x thumb chain: Proximal -> Metacarpal, Intermediate -> Proximal, Distal -> Distal.
-        switch (name.Trim().ToLowerInvariant())
-        {
-            case "leftthumbproximal": bone = HumanoidBone.LeftThumbMetacarpal; return true;
-            case "leftthumbintermediate": bone = HumanoidBone.LeftThumbProximal; return true;
-            case "rightthumbproximal": bone = HumanoidBone.RightThumbMetacarpal; return true;
-            case "rightthumbintermediate": bone = HumanoidBone.RightThumbProximal; return true;
-        }
-        return HumanoidBoneNames.TryParse(name, out bone);
-    }
+    private static bool TryParseVrm0HumanoidBone(string name, out HumanoidBone bone) =>
+        HumanoidBoneNames.TryParseVrm0(name, out bone);
 
     private static void ParseVrm1Humanoid(JsonElement vrm1, Dictionary<HumanoidBone, int> map, int nodeCount, List<VrmDiagnostic> diagnostics) =>
         ParseVrm1HumanoidCore(vrm1, map, nodeCount, diagnostics, "vrm1");
@@ -835,6 +1300,7 @@ public static class VrmLoader
     private static void ParseVrm0Expressions(
         JsonElement vrm0,
         List<VrmMesh> meshes,
+        List<VrmMaterial> materials,
         Dictionary<string, VrmExpression> map,
         List<VrmDiagnostic> diagnostics)
     {
@@ -842,6 +1308,10 @@ public static class VrmLoader
             !bsm.TryGetProperty("blendShapeGroups", out var groups) ||
             groups.ValueKind != JsonValueKind.Array)
             return;
+
+        var matIndexByName = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var i = 0; i < materials.Count; i++)
+            matIndexByName.TryAdd(materials[i].Name, i);
 
         foreach (var group in groups.EnumerateArray())
         {
@@ -897,11 +1367,48 @@ public static class VrmLoader
                 }
             }
 
+            var matBindings = new List<VrmMaterialBinding>();
+            if (group.TryGetProperty("materialValues", out var mvArr) && mvArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var mv in mvArr.EnumerateArray())
+                {
+                    var matName = GetString(mv, "materialName", string.Empty);
+                    var propName = GetString(mv, "propertyName", string.Empty);
+                    if (!matIndexByName.TryGetValue(matName, out var matIdx)) continue;
+                    var tv = GetFloatArray(mv, "targetValue");
+                    if (propName is "_MainTex_ST" or "_MainTex_ST_S" or "_MainTex_ST_T")
+                    {
+                        if (tv.Length >= 4)
+                        {
+                            var (s, o) = TextureTransform.VerticalFlipScaleOffset(new(tv[0], tv[1]), new(tv[2], tv[3]));
+                            matBindings.Add(new(matIdx, VrmMaterialChannel.TextureTransform, new(s, o.X, o.Y)));
+                        }
+                        continue;
+                    }
+                    VrmMaterialChannel? ch = propName switch
+                    {
+                        "_Color" => VrmMaterialChannel.Color,
+                        "_EmissionColor" => VrmMaterialChannel.EmissionColor,
+                        "_ShadeColor" => VrmMaterialChannel.ShadeColor,
+                        "_RimColor" => VrmMaterialChannel.RimColor,
+                        "_OutlineColor" => VrmMaterialChannel.OutlineColor,
+                        _ => null
+                    };
+                    if (ch is { } channel && tv.Length >= 3)
+                    {
+                        var val = new Vector4(tv[0], tv[1], tv[2], tv.Length >= 4 ? tv[3] : 1f);
+                        if (float.IsFinite(val.LengthSquared()))
+                            matBindings.Add(new(matIdx, channel, val));
+                    }
+                }
+            }
+
             map[rawName] = new VrmExpression
             {
                 Name = rawName,
                 IsBinary = GetBool(group, "isBinary", false),
-                MorphBindings = bindings
+                MorphBindings = bindings,
+                MaterialBindings = matBindings
             };
         }
     }
@@ -984,6 +1491,13 @@ public static class VrmLoader
                 }
             }
 
+            if (bucketName == "custom" && map.ContainsKey(prop.Name))
+            {
+                diagnostics.Add(new VrmDiagnostic("expression_duplicate_key",
+                    $"Custom expression '{prop.Name}' overrides an existing expression key.",
+                    VrmDiagnosticLevel.Warning));
+            }
+
             map[prop.Name] = new VrmExpression
             {
                 Name = prop.Name,
@@ -1047,18 +1561,23 @@ public static class VrmLoader
         _ => string.Empty
     };
 
-    private static VrmLookAtSpec ParseVrm0LookAt(JsonElement vrm0)
+    private static VrmLookAtSpec ParseVrm0LookAt(JsonElement vrm0, out int firstPersonBone, out Vector3 firstPersonOffset)
     {
+        firstPersonBone = -1;
+        firstPersonOffset = Vector3.Zero;
         if (!vrm0.TryGetProperty("firstPerson", out var fp) || fp.ValueKind != JsonValueKind.Object)
             return new VrmLookAtSpec();
+
+        firstPersonBone = GetInt(fp, "firstPersonBone", -1);
+        firstPersonOffset = ReadXyzObject(fp, "firstPersonBoneOffset", Vector3.Zero);
 
         // A first-person camera alone does not declare gaze. Preserve the procedural fallback there.
         if (!fp.TryGetProperty("lookAtTypeName", out _) && !fp.TryGetProperty("lookAtHorizontalInner", out _) &&
             !fp.TryGetProperty("lookAtHorizontalOuter", out _) && !fp.TryGetProperty("lookAtVerticalUp", out _) &&
-            !fp.TryGetProperty("lookAtVerticalDown", out _)) return new VrmLookAtSpec();
+            !fp.TryGetProperty("lookAtVerticalDown", out _)) return new VrmLookAtSpec() { OffsetFromHeadBone = firstPersonOffset };
 
-        var expressions = GetString(fp, "lookAtTypeName", "Bone") == "BlendShape";
-        return ReadLookAtMaps(fp, expressions, "lookAt", "xRange", "yRange");
+        var expressions = GetString(fp, "lookAtTypeName", "Bone").Equals("BlendShape", StringComparison.OrdinalIgnoreCase);
+        return ReadLookAtMaps(fp, expressions, "lookAt", "xRange", "yRange", firstPersonOffset);
     }
 
     private static VrmLookAtSpec ParseVrm1LookAt(JsonElement vrm1)
@@ -1066,13 +1585,52 @@ public static class VrmLoader
         if (!vrm1.TryGetProperty("lookAt", out var la) || la.ValueKind != JsonValueKind.Object)
             return new VrmLookAtSpec();
 
-        var expressions = GetString(la, "type", "bone") == "expression";
-        return ReadLookAtMaps(la, expressions, "rangeMap", "inputMaxValue", "outputScale");
+        var expressions = GetString(la, "type", "bone").Equals("expression", StringComparison.OrdinalIgnoreCase);
+        var offset = GetVec3(la, "offsetFromHeadBone", Vector3.Zero);
+        return ReadLookAtMaps(la, expressions, "rangeMap", "inputMaxValue", "outputScale", offset);
     }
+
+    private static void ParseVrm0FirstPerson(JsonElement vrm0, List<VrmNode> nodes, List<VrmMeshAnnotation> annotations)
+    {
+        if (!vrm0.TryGetProperty("firstPerson", out var fp) || fp.ValueKind != JsonValueKind.Object) return;
+        if (!fp.TryGetProperty("meshAnnotations", out var arr) || arr.ValueKind != JsonValueKind.Array) return;
+        foreach (var entry in arr.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object) continue;
+            var meshIdx = GetInt(entry, "mesh", -1);
+            var flag = ParseFirstPersonFlag(GetString(entry, "firstPersonFlag", "Auto"));
+            for (var n = 0; n < nodes.Count; n++)
+            {
+                if (nodes[n].MeshIndex == meshIdx)
+                    annotations.Add(new VrmMeshAnnotation(n, flag));
+            }
+        }
+    }
+
+    private static void ParseVrm1FirstPerson(JsonElement vrm1, int nodeCount, List<VrmMeshAnnotation> annotations)
+    {
+        if (!vrm1.TryGetProperty("firstPerson", out var fp) || fp.ValueKind != JsonValueKind.Object) return;
+        if (!fp.TryGetProperty("meshAnnotations", out var arr) || arr.ValueKind != JsonValueKind.Array) return;
+        foreach (var entry in arr.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object) continue;
+            var nodeIdx = GetInt(entry, "node", -1);
+            if ((uint)nodeIdx >= (uint)nodeCount) continue;
+            annotations.Add(new VrmMeshAnnotation(nodeIdx, ParseFirstPersonFlag(GetString(entry, "type", "auto"))));
+        }
+    }
+
+    private static VrmFirstPersonFlag ParseFirstPersonFlag(string raw) => raw.Trim().ToLowerInvariant() switch
+    {
+        "firstpersononly" => VrmFirstPersonFlag.FirstPersonOnly,
+        "thirdpersononly" => VrmFirstPersonFlag.ThirdPersonOnly,
+        "both" => VrmFirstPersonFlag.Both,
+        _ => VrmFirstPersonFlag.Auto
+    };
 
     // Both formats describe linear input/output ranges. 0.x custom curve tangents are not evaluated.
     private static VrmLookAtSpec ReadLookAtMaps(JsonElement parent, bool expressions, string prefix,
-        string inputName, string outputName)
+        string inputName, string outputName, Vector3 offsetFromHead)
     {
         var fallback = expressions ? 1f : 10f;
         (float Input, float Output) Read(string direction)
@@ -1089,7 +1647,8 @@ public static class VrmLoader
         return new VrmLookAtSpec(inner.Output, outer.Output, up.Output, down.Output)
         {
             ExpressionMode = expressions,
-            InputMaxDegrees = new(inner.Input, outer.Input, up.Input, down.Input)
+            InputMaxDegrees = new(inner.Input, outer.Input, up.Input, down.Input),
+            OffsetFromHeadBone = offsetFromHead
         };
     }
 
@@ -1097,7 +1656,8 @@ public static class VrmLoader
         JsonElement vrm0,
         List<VrmNode> nodes,
         List<VrmCollider> colliders,
-        List<VrmSpringBoneChain> chains)
+        List<VrmSpringBoneChain> chains,
+        List<VrmDiagnostic> diagnostics)
     {
         if (!vrm0.TryGetProperty("secondaryAnimation", out var sec) || sec.ValueKind != JsonValueKind.Object)
             return;
@@ -1110,7 +1670,11 @@ public static class VrmLoader
             {
                 var node = GetInt(cg, "node", -1);
                 var list = new List<int>();
-                if (cg.TryGetProperty("colliders", out var colArr) && colArr.ValueKind == JsonValueKind.Array)
+                if ((uint)node >= (uint)nodes.Count)
+                {
+                    diagnostics.Add(new("spring_collider_node_out_of_range", $"VRM 0.x colliderGroup {gIdx} references node {node} outside {nodes.Count} nodes; skipped."));
+                }
+                else if (cg.TryGetProperty("colliders", out var colArr) && colArr.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var c in colArr.EnumerateArray())
                     {
@@ -1132,11 +1696,13 @@ public static class VrmLoader
         foreach (var bg in bgArr.EnumerateArray())
         {
             var comment = GetString(bg, "comment", $"spring_{bIdx}");
-            var stiffness = GetFloat(bg, "stiffiness", GetFloat(bg, "stiffness", 1.0f));
-            var gravityPower = GetFloat(bg, "gravityPower", 0.35f);
+            var stiffness = Math.Max(0f, GetFloat(bg, "stiffiness", GetFloat(bg, "stiffness", 1.0f)));
+            var gravityPower = Math.Max(0f, GetFloat(bg, "gravityPower", 0.35f));
             var gravityDir = VrmMath.SafeNormalize(ReadXyzObject(bg, "gravityDir", new Vector3(0f, -1f, 0f)), -Vector3.UnitY);
-            var dragForce = Math.Clamp(GetFloat(bg, "dragForce", 0.4f), 0.01f, 0.99f);
-            var hitRadius = Math.Max(0.002f, GetFloat(bg, "hitRadius", 0.02f));
+            var dragForce = Math.Clamp(GetFloat(bg, "dragForce", 0.4f), 0f, 1f);
+            var hitRadius = Math.Max(0f, GetFloat(bg, "hitRadius", 0.02f));
+            var centerNode = GetInt(bg, "center", -1);
+            if (centerNode >= nodes.Count || centerNode < -1) centerNode = -1;
             var colliderGroupRefs = GetIntArray(bg, "colliderGroups");
             var resolvedColliders = new List<int>();
             foreach (var cgRef in colliderGroupRefs)
@@ -1154,7 +1720,7 @@ public static class VrmLoader
                     {
                         Name = comment,
                         JointNodeIndices = expanded,
-                        CenterNodeIndex = GetInt(bg, "center", -1),
+                        CenterNodeIndex = centerNode,
                         Stiffness = stiffness,
                         GravityPower = gravityPower,
                         GravityDirection = gravityDir,
@@ -1175,14 +1741,15 @@ public static class VrmLoader
 
         var visited = new HashSet<int>();
 
-        void Walk(int startNode)
+        void Walk(int startNode, int? prefixParent)
         {
+            var path = new List<int>();
+            if (prefixParent is { } parent) path.Add(parent);
             var current = startNode;
-            var path = new List<int> { current };
-            visited.Add(current);
+            if (!visited.Add(current)) return;
+            path.Add(current);
 
-            var guard = 0;
-            while (guard++ < 64)
+            while (true)
             {
                 var children = nodes[current].Children;
                 if (children.Length == 0)
@@ -1204,65 +1771,103 @@ public static class VrmLoader
                     continue;
                 }
 
-                // Branch point: emit linear trunk (if >= 2 nodes), then start independent chains per branch
-                // so sibling chains do not fight over the shared branch node's LocalRotation.
+                // Branch point: emit trunk, then start non-leaf child branches at the child (avoiding
+                // competing writebacks to the shared branch node), while keeping lone branch leaves.
                 if (path.Count >= 2)
                     chains.Add(path.ToArray());
 
                 foreach (var child in children)
                 {
                     if (child < 0 || child >= nodes.Count || visited.Contains(child)) continue;
-                    if (nodes[child].Children.Length > 0)
-                    {
-                        Walk(child);
-                    }
-                    else if (path.Count == 1 && visited.Add(child))
-                    {
-                        chains.Add([current, child]);
-                    }
+                    var isLeaf = nodes[child].Children.Length == 0;
+                    Walk(child, isLeaf ? current : null);
                 }
                 return;
             }
-
-            if (path.Count >= 2) chains.Add(path.ToArray());
         }
 
-        Walk(rootNode);
+        Walk(rootNode, null);
         return chains;
     }
 
     private static void ParseVrm1SpringBones(
         JsonElement spring1,
+        int nodeCount,
         List<VrmCollider> colliders,
-        List<VrmSpringBoneChain> chains)
+        List<VrmSpringBoneChain> chains,
+        List<VrmDiagnostic> diagnostics)
     {
+        var colliderRemap = new Dictionary<int, int>();
         if (spring1.TryGetProperty("colliders", out var colArr) && colArr.ValueKind == JsonValueKind.Array)
         {
+            var rawIdx = 0;
             foreach (var col in colArr.EnumerateArray())
             {
                 var node = GetInt(col, "node", -1);
-                var shapeKind = VrmColliderShape.Sphere;
-                var offset = Vector3.Zero;
-                var tail = Vector3.Zero;
-                var radius = 0.05f;
-                if (col.TryGetProperty("shape", out var shape) && shape.ValueKind == JsonValueKind.Object)
+                if ((uint)node >= (uint)nodeCount)
+                {
+                    diagnostics.Add(new("spring_collider_node_out_of_range",
+                        $"VRMC_springBone collider {rawIdx} references node {node} outside {nodeCount} nodes; skipped."));
+                    rawIdx++;
+                    continue;
+                }
+
+                VrmCollider? parsed = null;
+                if (col.TryGetProperty("extensions", out var colExt) && colExt.ValueKind == JsonValueKind.Object &&
+                    colExt.TryGetProperty("VRMC_springBone_extended_collider", out var extCol) && extCol.ValueKind == JsonValueKind.Object &&
+                    extCol.TryGetProperty("shape", out var extShape) && extShape.ValueKind == JsonValueKind.Object)
+                {
+                    if (extShape.TryGetProperty("plane", out var pl) && pl.ValueKind == JsonValueKind.Object)
+                    {
+                        var offset = GetVec3(pl, "offset", Vector3.Zero);
+                        var normal = VrmMath.SafeNormalize(GetVec3(pl, "normal", Vector3.UnitY), Vector3.UnitY);
+                        parsed = new VrmCollider(node, VrmColliderShape.Plane, offset, normal, 0f);
+                    }
+                    else if (extShape.TryGetProperty("sphere", out var sphIn) && sphIn.ValueKind == JsonValueKind.Object)
+                    {
+                        var offset = GetVec3(sphIn, "offset", Vector3.Zero);
+                        var radius = Math.Max(0.001f, GetFloat(sphIn, "radius", 0.05f));
+                        var inside = GetBool(sphIn, "inside", false);
+                        parsed = new VrmCollider(node, inside ? VrmColliderShape.SphereInside : VrmColliderShape.Sphere, offset, offset, radius);
+                    }
+                    else if (extShape.TryGetProperty("capsule", out var capIn) && capIn.ValueKind == JsonValueKind.Object)
+                    {
+                        var offset = GetVec3(capIn, "offset", Vector3.Zero);
+                        var tail = GetVec3(capIn, "tail", offset);
+                        var radius = Math.Max(0.001f, GetFloat(capIn, "radius", 0.05f));
+                        var inside = GetBool(capIn, "inside", false);
+                        parsed = new VrmCollider(node, inside ? VrmColliderShape.CapsuleInside : VrmColliderShape.Capsule, offset, tail, radius);
+                    }
+                }
+
+                if (parsed is null && col.TryGetProperty("shape", out var shape) && shape.ValueKind == JsonValueKind.Object)
                 {
                     if (shape.TryGetProperty("capsule", out var cap) && cap.ValueKind == JsonValueKind.Object)
                     {
-                        shapeKind = VrmColliderShape.Capsule;
-                        offset = GetVec3(cap, "offset", Vector3.Zero);
-                        tail = GetVec3(cap, "tail", offset);
-                        radius = Math.Max(0.001f, GetFloat(cap, "radius", 0.05f));
+                        var offset = GetVec3(cap, "offset", Vector3.Zero);
+                        var tail = GetVec3(cap, "tail", offset);
+                        var radius = Math.Max(0.001f, GetFloat(cap, "radius", 0.05f));
+                        parsed = new VrmCollider(node, VrmColliderShape.Capsule, offset, tail, radius);
                     }
                     else if (shape.TryGetProperty("sphere", out var sph) && sph.ValueKind == JsonValueKind.Object)
                     {
-                        shapeKind = VrmColliderShape.Sphere;
-                        offset = GetVec3(sph, "offset", Vector3.Zero);
-                        tail = offset;
-                        radius = Math.Max(0.001f, GetFloat(sph, "radius", 0.05f));
+                        var offset = GetVec3(sph, "offset", Vector3.Zero);
+                        var radius = Math.Max(0.001f, GetFloat(sph, "radius", 0.05f));
+                        parsed = new VrmCollider(node, VrmColliderShape.Sphere, offset, offset, radius);
                     }
                 }
-                colliders.Add(new VrmCollider(node, shapeKind, offset, tail, radius));
+
+                if (parsed is null)
+                {
+                    diagnostics.Add(new("spring_unknown_collider_shape",
+                        $"VRMC_springBone collider {rawIdx} has an unsupported or missing shape; skipped (no fallback sphere created)."));
+                }
+                else
+                {
+                    colliderRemap[rawIdx] = colliders.Count;
+                    colliders.Add(parsed);
+                }
+                rawIdx++;
             }
         }
 
@@ -1288,14 +1893,22 @@ public static class VrmLoader
                 foreach (var j in jArr.EnumerateArray())
                 {
                     var nodeIdx = GetInt(j, "node", -1);
-                    if (nodeIdx < 0) continue;
+                    if ((uint)nodeIdx >= (uint)nodeCount)
+                    {
+                        diagnostics.Add(new("spring_joint_node_out_of_range", $"Spring '{name}' joint references node {nodeIdx} outside {nodeCount} nodes; skipped."));
+                        continue;
+                    }
+                    var limit = ParseSpringBoneLimit(j);
                     joints.Add(nodeIdx);
                     settings.Add(new VrmSpringJoint(
                         Math.Max(0f, GetFloat(j, "stiffness", 1f)),
                         Math.Max(0f, GetFloat(j, "gravityPower", 0f)),
                         VrmMath.SafeNormalize(GetVec3(j, "gravityDir", -Vector3.UnitY), -Vector3.UnitY),
                         Math.Clamp(GetFloat(j, "dragForce", 0.5f), 0f, 1f),
-                        Math.Max(0f, GetFloat(j, "hitRadius", 0f))));
+                        Math.Max(0f, GetFloat(j, "hitRadius", 0f)))
+                    {
+                        AngleLimit = limit
+                    });
                 }
             }
 
@@ -1303,8 +1916,17 @@ public static class VrmLoader
             foreach (var cgIdx in GetIntArray(sp, "colliderGroups"))
             {
                 if (cgIdx >= 0 && cgIdx < colliderGroups.Count)
-                    resolvedColliders.AddRange(colliderGroups[cgIdx]);
+                {
+                    foreach (var rawColIdx in colliderGroups[cgIdx])
+                    {
+                        if (colliderRemap.TryGetValue(rawColIdx, out var mappedColIdx))
+                            resolvedColliders.Add(mappedColIdx);
+                    }
+                }
             }
+
+            var centerNode = GetInt(sp, "center", -1);
+            if (centerNode >= nodeCount || centerNode < -1) centerNode = -1;
 
             if (joints.Count >= 2)
             {
@@ -1312,7 +1934,7 @@ public static class VrmLoader
                 {
                     Name = name,
                     JointNodeIndices = joints.ToArray(),
-                    CenterNodeIndex = GetInt(sp, "center", -1),
+                    CenterNodeIndex = centerNode,
                     Joints = settings.ToArray(),
                     Stiffness = settings[0].Stiffness,
                     GravityPower = settings[0].GravityPower,
@@ -1324,6 +1946,47 @@ public static class VrmLoader
             }
             sIdx++;
         }
+    }
+
+    private static AngleLimitSettings ParseSpringBoneLimit(JsonElement joint)
+    {
+        if (!joint.TryGetProperty("extensions", out var jExt) || jExt.ValueKind != JsonValueKind.Object ||
+            !jExt.TryGetProperty("VRMC_springBone_limit", out var extLim) || extLim.ValueKind != JsonValueKind.Object ||
+            !extLim.TryGetProperty("limit", out var lim) || lim.ValueKind != JsonValueKind.Object)
+            return default;
+
+        if (lim.TryGetProperty("cone", out var cone) && cone.ValueKind == JsonValueKind.Object)
+        {
+            var rot = GetVec4(cone, "rotation", new Vector4(0f, 0f, 0f, 1f));
+            return new AngleLimitSettings
+            {
+                Kind = AngleLimitKind.Cone,
+                Limit1 = Math.Clamp(GetFloat(cone, "angle", MathF.PI), 0f, MathF.PI),
+                Offset = VrmMath.SafeNormalize(new Quaternion(rot.X, rot.Y, rot.Z, rot.W))
+            };
+        }
+        if (lim.TryGetProperty("hinge", out var hinge) && hinge.ValueKind == JsonValueKind.Object)
+        {
+            var rot = GetVec4(hinge, "rotation", new Vector4(0f, 0f, 0f, 1f));
+            return new AngleLimitSettings
+            {
+                Kind = AngleLimitKind.Hinge,
+                Limit1 = Math.Clamp(GetFloat(hinge, "angle", MathF.PI), 0f, MathF.PI),
+                Offset = VrmMath.SafeNormalize(new Quaternion(rot.X, rot.Y, rot.Z, rot.W))
+            };
+        }
+        if (lim.TryGetProperty("spherical", out var sph) && sph.ValueKind == JsonValueKind.Object)
+        {
+            var rot = GetVec4(sph, "rotation", new Vector4(0f, 0f, 0f, 1f));
+            return new AngleLimitSettings
+            {
+                Kind = AngleLimitKind.Spherical,
+                Limit1 = Math.Clamp(GetFloat(sph, "pitch", MathF.PI), 0f, MathF.PI),
+                Limit2 = Math.Clamp(GetFloat(sph, "yaw", MathF.PI * 0.5f), 0f, MathF.PI * 0.5f),
+                Offset = VrmMath.SafeNormalize(new Quaternion(rot.X, rot.Y, rot.Z, rot.W))
+            };
+        }
+        return default;
     }
 
     private static (Quaternion[] WorldRots, Quaternion[] ParentWorldRots) ComputeRestOrientations(List<VrmNode> nodes)
@@ -1434,7 +2097,6 @@ public static class VrmLoader
             return;
 
         var candidate = GetInt(lookAt, "node", -1);
-        offset = GetVec3(lookAt, "offsetFromHeadBone", Vector3.Zero);
         if (candidate < 0 || candidate >= nodeCount)
         {
             diagnostics.Add(new VrmDiagnostic("vrma_lookat_node_out_of_range",
@@ -1442,6 +2104,7 @@ public static class VrmLoader
                 VrmDiagnosticLevel.Warning, candidate));
             return;
         }
+        offset = GetVec3(lookAt, "offsetFromHeadBone", Vector3.Zero);
         node = candidate;
     }
 
@@ -1451,107 +2114,134 @@ public static class VrmLoader
         List<VrmDiagnostic> diagnostics)
     {
         var result = new List<VrmNodeConstraint>();
-        if (!root.TryGetProperty("extensions", out var extensions) || extensions.ValueKind != JsonValueKind.Object)
-            return result;
-        if (!extensions.TryGetProperty("VRMC_node_constraint", out var ext) || ext.ValueKind != JsonValueKind.Object)
-            return result;
-        if (!ext.TryGetProperty("constraints", out var constraints) || constraints.ValueKind != JsonValueKind.Array)
-            return result;
-
-        var index = 0;
-        foreach (var entry in constraints.EnumerateArray())
+        // Official VRM 1.0 VRMC_node_constraint is a NODE-level extension:
+        // nodes[destination].extensions.VRMC_node_constraint.constraint.{rotation|roll|aim}
+        if (root.TryGetProperty("nodes", out var nodesEl) && nodesEl.ValueKind == JsonValueKind.Array)
         {
-            index++;
-            if (!entry.TryGetProperty("constraint", out var constraint) || constraint.ValueKind != JsonValueKind.Object)
+            var destIdx = 0;
+            foreach (var nodeEl in nodesEl.EnumerateArray())
             {
-                diagnostics.Add(new VrmDiagnostic("node_constraint_invalid_entry",
-                    $"VRMC_node_constraint entry #{index} has no constraint object; skipped."));
-                continue;
-            }
-
-            var hasRotation = constraint.TryGetProperty("rotation", out var rotation) && rotation.ValueKind == JsonValueKind.Object;
-            var hasRoll = constraint.TryGetProperty("roll", out var roll) && roll.ValueKind == JsonValueKind.Object;
-            var hasAim = constraint.TryGetProperty("aim", out var aim) && aim.ValueKind == JsonValueKind.Object;
-            var kindCount = (hasRotation ? 1 : 0) + (hasRoll ? 1 : 0) + (hasAim ? 1 : 0);
-            if (kindCount != 1)
-            {
-                diagnostics.Add(new VrmDiagnostic("node_constraint_invalid_kind",
-                    $"VRMC_node_constraint entry #{index} must declare exactly one of rotation/roll/aim; skipped."));
-                continue;
-            }
-
-            VrmNodeConstraintKind kind;
-            JsonElement body;
-            if (hasRotation) { kind = VrmNodeConstraintKind.Rotation; body = rotation; }
-            else if (hasRoll) { kind = VrmNodeConstraintKind.Roll; body = roll; }
-            else { kind = VrmNodeConstraintKind.Aim; body = aim; }
-
-            var source = GetInt(body, "source", -1);
-            var destination = GetInt(body, "destination", -1);
-            if (source < 0 || source >= nodeCount || destination < 0 || destination >= nodeCount)
-            {
-                diagnostics.Add(new VrmDiagnostic("node_constraint_node_out_of_range",
-                    $"VRMC_node_constraint entry #{index} ({kind}) references source {source} / destination {destination}, outside the {nodeCount} node(s) of the document; skipped.",
-                    VrmDiagnosticLevel.Warning, destination));
-                continue;
-            }
-
-            var weight = GetFloat(body, "weight", 1f);
-            if (!float.IsFinite(weight))
-            {
-                diagnostics.Add(new VrmDiagnostic("node_constraint_invalid_weight",
-                    $"VRMC_node_constraint entry #{index} ({kind}) has a non-finite weight; defaulted to 1.",
-                    VrmDiagnosticLevel.Warning, destination));
-                weight = 1f;
-            }
-            weight = Math.Clamp(weight, 0f, 1f);
-
-            var rollAxis = VrmRollAxis.X;
-            var aimAxis = VrmAimAxis.PositiveZ;
-            if (kind == VrmNodeConstraintKind.Roll)
-            {
-                var rawAxis = GetString(body, "rollAxis", "X").Trim().ToUpperInvariant();
-                switch (rawAxis)
+                if (nodeEl.ValueKind == JsonValueKind.Object &&
+                    nodeEl.TryGetProperty("extensions", out var nExt) && nExt.ValueKind == JsonValueKind.Object &&
+                    nExt.TryGetProperty("VRMC_node_constraint", out var ncExt) && ncExt.ValueKind == JsonValueKind.Object &&
+                    ncExt.TryGetProperty("constraint", out var constraint) && constraint.ValueKind == JsonValueKind.Object)
                 {
-                    case "X": rollAxis = VrmRollAxis.X; break;
-                    case "Y": rollAxis = VrmRollAxis.Y; break;
-                    case "Z": rollAxis = VrmRollAxis.Z; break;
-                    default:
-                        diagnostics.Add(new VrmDiagnostic("node_constraint_unknown_roll_axis",
-                            $"VRMC_node_constraint entry #{index} has unknown rollAxis '{rawAxis}'; defaulted to X."));
-                        break;
+                    var parsed = ParseConstraintObject(constraint, destIdx, nodeCount, $"node {destIdx}", diagnostics);
+                    if (parsed is not null) result.Add(parsed);
                 }
+                destIdx++;
             }
-            else if (kind == VrmNodeConstraintKind.Aim)
-            {
-                var rawAxis = GetString(body, "aimAxis", "PositiveZ").Trim().ToLowerInvariant();
-                switch (rawAxis)
-                {
-                    case "positivex": aimAxis = VrmAimAxis.PositiveX; break;
-                    case "negativex": aimAxis = VrmAimAxis.NegativeX; break;
-                    case "positivey": aimAxis = VrmAimAxis.PositiveY; break;
-                    case "negativey": aimAxis = VrmAimAxis.NegativeY; break;
-                    case "positivez": aimAxis = VrmAimAxis.PositiveZ; break;
-                    case "negativez": aimAxis = VrmAimAxis.NegativeZ; break;
-                    default:
-                        diagnostics.Add(new VrmDiagnostic("node_constraint_unknown_aim_axis",
-                            $"VRMC_node_constraint entry #{index} has unknown aimAxis '{rawAxis}'; defaulted to PositiveZ."));
-                        break;
-                }
-            }
+        }
 
-            result.Add(new VrmNodeConstraint
-            {
-                Kind = kind,
-                SourceNodeIndex = source,
-                TargetNodeIndex = destination,
-                Weight = weight,
-                RollAxis = rollAxis,
-                AimAxis = aimAxis
-            });
+        // Report non-standard root-level declarations instead of silently treating them as compliant.
+        if (root.TryGetProperty("extensions", out var extensions) && extensions.ValueKind == JsonValueKind.Object &&
+            extensions.TryGetProperty("VRMC_node_constraint", out var rootExt) && rootExt.ValueKind == JsonValueKind.Object)
+        {
+            diagnostics.Add(new VrmDiagnostic("node_constraint_nonstandard_root_extension",
+                "Root-level extensions.VRMC_node_constraint is non-standard; VRM 1.0 defines VRMC_node_constraint per node (nodes[i].extensions.VRMC_node_constraint).",
+                VrmDiagnosticLevel.Warning));
         }
 
         return result;
+    }
+
+    private static VrmNodeConstraint? ParseConstraintObject(
+        JsonElement constraint,
+        int destination,
+        int nodeCount,
+        string label,
+        List<VrmDiagnostic> diagnostics)
+    {
+        var hasRotation = constraint.TryGetProperty("rotation", out var rotation) && rotation.ValueKind == JsonValueKind.Object;
+        var hasRoll = constraint.TryGetProperty("roll", out var roll) && roll.ValueKind == JsonValueKind.Object;
+        var hasAim = constraint.TryGetProperty("aim", out var aim) && aim.ValueKind == JsonValueKind.Object;
+        var kindCount = (hasRotation ? 1 : 0) + (hasRoll ? 1 : 0) + (hasAim ? 1 : 0);
+        if (kindCount != 1)
+        {
+            diagnostics.Add(new VrmDiagnostic("node_constraint_invalid_kind",
+                $"VRMC_node_constraint on {label} must declare exactly one of rotation/roll/aim; skipped.",
+                VrmDiagnosticLevel.Warning, destination));
+            return null;
+        }
+
+        VrmNodeConstraintKind kind;
+        JsonElement body;
+        if (hasRotation) { kind = VrmNodeConstraintKind.Rotation; body = rotation; }
+        else if (hasRoll) { kind = VrmNodeConstraintKind.Roll; body = roll; }
+        else { kind = VrmNodeConstraintKind.Aim; body = aim; }
+
+        var source = GetInt(body, "source", -1);
+        if (source < 0 || source >= nodeCount || destination < 0 || destination >= nodeCount)
+        {
+            diagnostics.Add(new VrmDiagnostic("node_constraint_node_out_of_range",
+                $"VRMC_node_constraint on {label} ({kind}) references source {source} / destination {destination}, outside the {nodeCount} node(s) of the document; skipped.",
+                VrmDiagnosticLevel.Warning, destination));
+            return null;
+        }
+
+        if (source == destination)
+        {
+            diagnostics.Add(new VrmDiagnostic("node_constraint_self_reference",
+                $"VRMC_node_constraint on {label} ({kind}) cannot reference itself; skipped.",
+                VrmDiagnosticLevel.Warning, destination));
+            return null;
+        }
+
+        var weight = GetFloat(body, "weight", 1f);
+        if (!float.IsFinite(weight))
+        {
+            diagnostics.Add(new VrmDiagnostic("node_constraint_invalid_weight",
+                $"VRMC_node_constraint on {label} ({kind}) has a non-finite weight; defaulted to 1.",
+                VrmDiagnosticLevel.Warning, destination));
+            weight = 1f;
+        }
+        weight = Math.Clamp(weight, 0f, 1f);
+
+        var rollAxis = VrmRollAxis.X;
+        var aimAxis = VrmAimAxis.PositiveZ;
+        if (kind == VrmNodeConstraintKind.Roll)
+        {
+            var rawAxis = GetString(body, "rollAxis", "X").Trim().ToUpperInvariant();
+            switch (rawAxis)
+            {
+                case "X": rollAxis = VrmRollAxis.X; break;
+                case "Y": rollAxis = VrmRollAxis.Y; break;
+                case "Z": rollAxis = VrmRollAxis.Z; break;
+                default:
+                    diagnostics.Add(new VrmDiagnostic("node_constraint_unknown_roll_axis",
+                        $"VRMC_node_constraint on {label} has unknown rollAxis '{rawAxis}'; defaulted to X.",
+                        VrmDiagnosticLevel.Warning, destination));
+                    break;
+            }
+        }
+        else if (kind == VrmNodeConstraintKind.Aim)
+        {
+            var rawAxis = GetString(body, "aimAxis", "PositiveZ").Trim().ToLowerInvariant();
+            switch (rawAxis)
+            {
+                case "positivex": aimAxis = VrmAimAxis.PositiveX; break;
+                case "negativex": aimAxis = VrmAimAxis.NegativeX; break;
+                case "positivey": aimAxis = VrmAimAxis.PositiveY; break;
+                case "negativey": aimAxis = VrmAimAxis.NegativeY; break;
+                case "positivez": aimAxis = VrmAimAxis.PositiveZ; break;
+                case "negativez": aimAxis = VrmAimAxis.NegativeZ; break;
+                default:
+                    diagnostics.Add(new VrmDiagnostic("node_constraint_unknown_aim_axis",
+                        $"VRMC_node_constraint on {label} has unknown aimAxis '{rawAxis}'; defaulted to PositiveZ.",
+                        VrmDiagnosticLevel.Warning, destination));
+                    break;
+            }
+        }
+
+        return new VrmNodeConstraint
+        {
+            Kind = kind,
+            SourceNodeIndex = source,
+            TargetNodeIndex = destination,
+            Weight = weight,
+            RollAxis = rollAxis,
+            AimAxis = aimAxis
+        };
     }
 
     private static List<VrmAnimationClip> ParseAnimations(
@@ -1848,7 +2538,8 @@ public static class VrmLoader
     private sealed class AccessorReader(
         List<byte[]> buffers,
         List<BufferViewInfo> views,
-        List<AccessorInfo> accessors)
+        List<AccessorInfo> accessors,
+        List<VrmDiagnostic> diagnostics)
     {
         private static int ComponentCount(string type) => type switch
         {
@@ -1856,6 +2547,8 @@ public static class VrmLoader
             "VEC2" => 2,
             "VEC3" => 3,
             "VEC4" => 4,
+            "MAT2" => 4,
+            "MAT3" => 9,
             "MAT4" => 16,
             _ => 1
         };
@@ -1868,19 +2561,27 @@ public static class VrmLoader
             _ => 4
         };
 
-        private (byte[] Buffer, int Start, int Stride, AccessorInfo Acc, int Comps) Resolve(int accessorIndex)
+        private (byte[] Buffer, long Start, long ViewEnd, int Stride, AccessorInfo Acc, int Comps) Resolve(int accessorIndex)
         {
             if (accessorIndex < 0 || accessorIndex >= accessors.Count)
                 throw new InvalidDataException($"Accessor index {accessorIndex} out of bounds.");
             var acc = accessors[accessorIndex];
+            if (acc.Count < 0 || acc.Count > MaxAccessorElements)
+                throw new InvalidDataException($"Accessor {accessorIndex} element count {acc.Count} is invalid or exceeds safety cap.");
             var comps = ComponentCount(acc.Type);
+            if ((long)acc.Count * comps > MaxAccessorElements)
+                throw new InvalidDataException($"Accessor {accessorIndex} expanded float count exceeds safety cap.");
             if (acc.BufferView < 0 || acc.BufferView >= views.Count)
-                return ([], 0, comps * ComponentByteSize(acc.ComponentType), acc, comps);
+                return ([], 0, 0, comps * ComponentByteSize(acc.ComponentType), acc, comps);
             var bv = views[acc.BufferView];
             var buf = bv.Buffer >= 0 && bv.Buffer < buffers.Count ? buffers[bv.Buffer] : [];
+            if (bv.ByteOffset < 0 || bv.ByteLength < 0 || acc.ByteOffset < 0)
+                throw new InvalidDataException($"Accessor {accessorIndex} has negative byte offset or length.");
+            var viewEnd = Math.Min((long)buf.Length, (long)bv.ByteOffset + bv.ByteLength);
+            var start = (long)bv.ByteOffset + acc.ByteOffset;
             var elemSize = comps * ComponentByteSize(acc.ComponentType);
             var stride = bv.ByteStride > 0 ? bv.ByteStride : elemSize;
-            return (buf, bv.ByteOffset + acc.ByteOffset, stride, acc, comps);
+            return (buf, start, viewEnd, stride, acc, comps);
         }
 
         private static float ReadComponentAsFloat(ReadOnlySpan<byte> src, int componentType, bool normalized) => componentType switch
@@ -1890,7 +2591,7 @@ public static class VrmLoader
             5120 => normalized ? Math.Max(((sbyte)src[0]) / 127f, -1f) : (sbyte)src[0],
             5123 => normalized ? BinaryPrimitives.ReadUInt16LittleEndian(src) / 65535f : BinaryPrimitives.ReadUInt16LittleEndian(src),
             5122 => normalized ? Math.Max(BinaryPrimitives.ReadInt16LittleEndian(src) / 32767f, -1f) : BinaryPrimitives.ReadInt16LittleEndian(src),
-            5125 => BinaryPrimitives.ReadUInt32LittleEndian(src),
+            5125 => normalized ? BinaryPrimitives.ReadUInt32LittleEndian(src) / 4294967295f : BinaryPrimitives.ReadUInt32LittleEndian(src),
             _ => 0f
         };
 
@@ -1899,23 +2600,21 @@ public static class VrmLoader
             5121 => src[0],
             5123 => BinaryPrimitives.ReadUInt16LittleEndian(src),
             5125 => BinaryPrimitives.ReadUInt32LittleEndian(src),
-            5122 => (uint)Math.Max((short)0, BinaryPrimitives.ReadInt16LittleEndian(src)),
-            5126 => (uint)Math.Max(0f, BinaryPrimitives.ReadSingleLittleEndian(src)),
             _ => 0u
         };
 
         public float[] ReadScalars(int accessorIndex)
         {
-            var (buf, start, stride, acc, _) = Resolve(accessorIndex);
+            var (buf, start, viewEnd, stride, acc, _) = Resolve(accessorIndex);
             var result = new float[acc.Count];
             var compSize = ComponentByteSize(acc.ComponentType);
             if (buf.Length > 0)
             {
                 for (var i = 0; i < acc.Count; i++)
                 {
-                    var off = start + i * stride;
-                    if (off + compSize <= buf.Length)
-                        result[i] = ReadComponentAsFloat(buf.AsSpan(off, compSize), acc.ComponentType, acc.Normalized);
+                    var off = start + (long)i * stride;
+                    if (off >= 0 && off + compSize <= viewEnd)
+                        result[i] = ReadComponentAsFloat(buf.AsSpan((int)off, compSize), acc.ComponentType, acc.Normalized);
                 }
             }
             ApplySparseFloats(acc, 1, result);
@@ -1924,19 +2623,19 @@ public static class VrmLoader
 
         public float[] ReadFlatFloats(int accessorIndex)
         {
-            var (buf, start, stride, acc, comps) = Resolve(accessorIndex);
-            var result = new float[acc.Count * comps];
+            var (buf, start, viewEnd, stride, acc, comps) = Resolve(accessorIndex);
+            var result = new float[checked(acc.Count * comps)];
             var compSize = ComponentByteSize(acc.ComponentType);
             if (buf.Length > 0)
             {
                 for (var i = 0; i < acc.Count; i++)
                 {
-                    var elemBase = start + i * stride;
+                    var elemBase = start + (long)i * stride;
                     for (var c = 0; c < comps; c++)
                     {
-                        var off = elemBase + c * compSize;
-                        if (off + compSize <= buf.Length)
-                            result[i * comps + c] = ReadComponentAsFloat(buf.AsSpan(off, compSize), acc.ComponentType, acc.Normalized);
+                        var off = elemBase + (long)c * compSize;
+                        if (off >= 0 && off + compSize <= viewEnd)
+                            result[i * comps + c] = ReadComponentAsFloat(buf.AsSpan((int)off, compSize), acc.ComponentType, acc.Normalized);
                     }
                 }
             }
@@ -1944,38 +2643,59 @@ public static class VrmLoader
             return result;
         }
 
-        private void ApplySparseFloats(AccessorInfo acc, int comps, float[] destination)
+        private bool TryResolveSparse(
+            SparseAccessorInfo sp,
+            out byte[] idxBuf, out long idxStart, out long idxEnd, out int idxCompSize,
+            out byte[] valBuf, out long valStart, out long valEnd)
         {
-            if (acc.Sparse is not { } sp || sp.Count <= 0) return;
-            if (sp.IndicesBufferView < 0 || sp.IndicesBufferView >= views.Count) return;
-            if (sp.ValuesBufferView < 0 || sp.ValuesBufferView >= views.Count) return;
-
+            idxBuf = []; idxStart = 0; idxEnd = 0; idxCompSize = 2;
+            valBuf = []; valStart = 0; valEnd = 0;
+            if (sp.Count <= 0 || sp.Count > MaxAccessorElements) return false;
+            if (sp.IndicesBufferView < 0 || sp.IndicesBufferView >= views.Count) return false;
+            if (sp.ValuesBufferView < 0 || sp.ValuesBufferView >= views.Count) return false;
+            if (sp.IndicesComponentType is not (5121 or 5123 or 5125))
+            {
+                diagnostics.Add(new("accessor_sparse_invalid_index_type",
+                    $"Sparse accessor uses invalid index componentType {sp.IndicesComponentType}; skipped."));
+                return false;
+            }
             var idxBv = views[sp.IndicesBufferView];
             var valBv = views[sp.ValuesBufferView];
-            if (idxBv.Buffer < 0 || idxBv.Buffer >= buffers.Count) return;
-            if (valBv.Buffer < 0 || valBv.Buffer >= buffers.Count) return;
+            if (idxBv.Buffer < 0 || idxBv.Buffer >= buffers.Count || valBv.Buffer < 0 || valBv.Buffer >= buffers.Count) return false;
+            if (idxBv.ByteOffset < 0 || idxBv.ByteLength < 0 || sp.IndicesByteOffset < 0 ||
+                valBv.ByteOffset < 0 || valBv.ByteLength < 0 || sp.ValuesByteOffset < 0) return false;
 
-            var idxBuf = buffers[idxBv.Buffer];
-            var valBuf = buffers[valBv.Buffer];
-            var idxStart = idxBv.ByteOffset + sp.IndicesByteOffset;
-            var valStart = valBv.ByteOffset + sp.ValuesByteOffset;
-            var idxCompSize = ComponentByteSize(sp.IndicesComponentType);
+            idxBuf = buffers[idxBv.Buffer];
+            valBuf = buffers[valBv.Buffer];
+            idxStart = (long)idxBv.ByteOffset + sp.IndicesByteOffset;
+            idxEnd = Math.Min((long)idxBuf.Length, (long)idxBv.ByteOffset + idxBv.ByteLength);
+            valStart = (long)valBv.ByteOffset + sp.ValuesByteOffset;
+            valEnd = Math.Min((long)valBuf.Length, (long)valBv.ByteOffset + valBv.ByteLength);
+            idxCompSize = ComponentByteSize(sp.IndicesComponentType);
+            return true;
+        }
+
+        private void ApplySparseFloats(AccessorInfo acc, int comps, float[] destination)
+        {
+            if (acc.Sparse is not { } sp) return;
+            if (!TryResolveSparse(sp, out var idxBuf, out var idxStart, out var idxEnd, out var idxCompSize,
+                out var valBuf, out var valStart, out var valEnd)) return;
+
             var valCompSize = ComponentByteSize(acc.ComponentType);
-            var valElemSize = comps * valCompSize;
-
+            var valElemSize = (long)comps * valCompSize;
             for (var i = 0; i < sp.Count; i++)
             {
-                var idxOff = idxStart + i * idxCompSize;
-                if (idxOff + idxCompSize > idxBuf.Length) break;
-                var targetElem = (int)ReadComponentAsUInt(idxBuf.AsSpan(idxOff, idxCompSize), sp.IndicesComponentType);
-                if (targetElem < 0 || targetElem >= acc.Count) continue;
+                var idxOff = idxStart + (long)i * idxCompSize;
+                if (idxOff + idxCompSize > idxEnd) break;
+                var targetElem = ReadComponentAsUInt(idxBuf.AsSpan((int)idxOff, idxCompSize), sp.IndicesComponentType);
+                if (targetElem >= (uint)acc.Count) continue;
 
                 var valElemBase = valStart + i * valElemSize;
                 for (var c = 0; c < comps; c++)
                 {
-                    var off = valElemBase + c * valCompSize;
-                    if (off + valCompSize <= valBuf.Length)
-                        destination[targetElem * comps + c] = ReadComponentAsFloat(valBuf.AsSpan(off, valCompSize), acc.ComponentType, acc.Normalized);
+                    var off = valElemBase + (long)c * valCompSize;
+                    if (off >= 0 && off + valCompSize <= valEnd)
+                        destination[(int)targetElem * comps + c] = ReadComponentAsFloat(valBuf.AsSpan((int)off, valCompSize), acc.ComponentType, acc.Normalized);
                 }
             }
         }
@@ -2012,7 +2732,7 @@ public static class VrmLoader
 
         public Vector4[] ReadColorVec4(int accessorIndex)
         {
-            var (_, _, _, acc, comps) = Resolve(accessorIndex);
+            var (_, _, _, _, acc, comps) = Resolve(accessorIndex);
             var flat = ReadFlatFloats(accessorIndex);
             var result = new Vector4[acc.Count];
             if (comps == 3)
@@ -2020,44 +2740,85 @@ public static class VrmLoader
                 for (var i = 0; i < acc.Count; i++)
                     result[i] = new Vector4(flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2], 1f);
             }
-            else
+            else if (comps >= 4)
             {
                 for (var i = 0; i < acc.Count; i++)
-                    result[i] = new Vector4(flat[i * 4], flat[i * 4 + 1], flat[i * 4 + 2], flat[i * 4 + 3]);
+                    result[i] = new Vector4(flat[i * comps], flat[i * comps + 1], flat[i * comps + 2], flat[i * comps + 3]);
+            }
+            else
+            {
+                diagnostics.Add(new("mesh_invalid_color_type", $"COLOR_0 accessor {accessorIndex} uses unexpected type '{acc.Type}'; defaulted to white."));
+                Array.Fill(result, Vector4.One);
             }
             return result;
         }
 
         public uint[] ReadIndices(int accessorIndex)
         {
-            var (buf, start, stride, acc, _) = Resolve(accessorIndex);
+            var (buf, start, viewEnd, stride, acc, _) = Resolve(accessorIndex);
             var result = new uint[acc.Count];
-            if (buf.Length == 0) return result;
             var compSize = ComponentByteSize(acc.ComponentType);
-            for (var i = 0; i < acc.Count; i++)
+            if (buf.Length > 0)
             {
-                var off = start + i * stride;
-                if (off + compSize <= buf.Length)
-                    result[i] = ReadComponentAsUInt(buf.AsSpan(off, compSize), acc.ComponentType);
+                for (var i = 0; i < acc.Count; i++)
+                {
+                    var off = start + (long)i * stride;
+                    if (off >= 0 && off + compSize <= viewEnd)
+                        result[i] = ReadComponentAsUInt(buf.AsSpan((int)off, compSize), acc.ComponentType);
+                }
+            }
+            if (acc.Sparse is { } sp && TryResolveSparse(sp, out var idxBuf, out var idxStart, out var idxEnd, out var idxCompSize,
+                out var valBuf, out var valStart, out var valEnd))
+            {
+                for (var i = 0; i < sp.Count; i++)
+                {
+                    var idxOff = idxStart + (long)i * idxCompSize;
+                    if (idxOff + idxCompSize > idxEnd) break;
+                    var targetElem = ReadComponentAsUInt(idxBuf.AsSpan((int)idxOff, idxCompSize), sp.IndicesComponentType);
+                    var valOff = valStart + (long)i * compSize;
+                    if (targetElem < (uint)acc.Count && valOff >= 0 && valOff + compSize <= valEnd)
+                        result[targetElem] = ReadComponentAsUInt(valBuf.AsSpan((int)valOff, compSize), acc.ComponentType);
+                }
             }
             return result;
         }
 
         public ushort[] ReadJoints4(int accessorIndex)
         {
-            var (buf, start, stride, acc, comps) = Resolve(accessorIndex);
-            var result = new ushort[acc.Count * 4];
-            if (buf.Length == 0) return result;
+            var (buf, start, viewEnd, stride, acc, comps) = Resolve(accessorIndex);
+            var result = new ushort[checked(acc.Count * 4)];
             var compSize = ComponentByteSize(acc.ComponentType);
             var readComps = Math.Min(comps, 4);
-            for (var i = 0; i < acc.Count; i++)
+            if (buf.Length > 0)
             {
-                var elemBase = start + i * stride;
-                for (var c = 0; c < readComps; c++)
+                for (var i = 0; i < acc.Count; i++)
                 {
-                    var off = elemBase + c * compSize;
-                    if (off + compSize <= buf.Length)
-                        result[i * 4 + c] = (ushort)ReadComponentAsUInt(buf.AsSpan(off, compSize), acc.ComponentType);
+                    var elemBase = start + (long)i * stride;
+                    for (var c = 0; c < readComps; c++)
+                    {
+                        var off = elemBase + (long)c * compSize;
+                        if (off >= 0 && off + compSize <= viewEnd)
+                            result[i * 4 + c] = (ushort)Math.Min(ushort.MaxValue, ReadComponentAsUInt(buf.AsSpan((int)off, compSize), acc.ComponentType));
+                    }
+                }
+            }
+            if (acc.Sparse is { } sp && TryResolveSparse(sp, out var idxBuf, out var idxStart, out var idxEnd, out var idxCompSize,
+                out var valBuf, out var valStart, out var valEnd))
+            {
+                var valElemSize = (long)comps * compSize;
+                for (var i = 0; i < sp.Count; i++)
+                {
+                    var idxOff = idxStart + (long)i * idxCompSize;
+                    if (idxOff + idxCompSize > idxEnd) break;
+                    var targetElem = ReadComponentAsUInt(idxBuf.AsSpan((int)idxOff, idxCompSize), sp.IndicesComponentType);
+                    if (targetElem >= (uint)acc.Count) continue;
+                    var valElemBase = valStart + i * valElemSize;
+                    for (var c = 0; c < readComps; c++)
+                    {
+                        var off = valElemBase + (long)c * compSize;
+                        if (off >= 0 && off + compSize <= valEnd)
+                            result[(int)targetElem * 4 + c] = (ushort)Math.Min(ushort.MaxValue, ReadComponentAsUInt(valBuf.AsSpan((int)off, compSize), acc.ComponentType));
+                    }
                 }
             }
             return result;
@@ -2089,9 +2850,11 @@ public static class VrmLoader
         foreach (var item in arr.EnumerateArray())
         {
             if (i >= 16) break;
-            f[i++] = item.GetSingle();
+            if (item.ValueKind == JsonValueKind.Number && item.TryGetSingle(out var v) && float.IsFinite(v))
+                f[i] = v;
+            i++;
         }
-        return new Matrix4x4(
+        return i < 16 ? Matrix4x4.Identity : new Matrix4x4(
             f[0], f[1], f[2], f[3],
             f[4], f[5], f[6], f[7],
             f[8], f[9], f[10], f[11],
@@ -2099,10 +2862,10 @@ public static class VrmLoader
     }
 
     private static int GetInt(JsonElement obj, string name, int fallback) =>
-        obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : fallback;
+        obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var res) ? res : fallback;
 
     private static float GetFloat(JsonElement obj, string name, float fallback) =>
-        obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetSingle() : fallback;
+        obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetSingle(out var res) && float.IsFinite(res) ? res : fallback;
 
     private static bool GetBool(JsonElement obj, string name, bool fallback) =>
         obj.TryGetProperty(name, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : fallback;
@@ -2115,7 +2878,7 @@ public static class VrmLoader
         if (!obj.TryGetProperty(name, out var arr) || arr.ValueKind != JsonValueKind.Array) return [];
         var list = new List<int>();
         foreach (var e in arr.EnumerateArray())
-            if (e.ValueKind == JsonValueKind.Number) list.Add(e.GetInt32());
+            if (e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out var res)) list.Add(res);
         return list.ToArray();
     }
 
@@ -2124,7 +2887,7 @@ public static class VrmLoader
         if (!obj.TryGetProperty(name, out var arr) || arr.ValueKind != JsonValueKind.Array) return [];
         var list = new List<float>();
         foreach (var e in arr.EnumerateArray())
-            if (e.ValueKind == JsonValueKind.Number) list.Add(e.GetSingle());
+            if (e.ValueKind == JsonValueKind.Number && e.TryGetSingle(out var res) && float.IsFinite(res)) list.Add(res);
         return list.ToArray();
     }
 

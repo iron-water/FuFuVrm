@@ -815,7 +815,8 @@ public sealed class LocomotionController
 
             if (_swingNow[i] && weight > 0.01f && MathF.Abs(pitchRad) > 1e-5f)
             {
-                var pitch = pitchRad * weight * MathF.Sin(MathF.PI * _swingU[i]);
+                var forwardSign = pose.Document.Metadata.SpecVersion == VrmSpecVersion.Vrm0 ? -1f : 1f;
+                var pitch = pitchRad * weight * MathF.Sin(MathF.PI * _swingU[i]) * forwardSign;
                 if (MathF.Abs(pitch) > 1e-4f)
                 {
                     pose.LocalRotations[_footNode[i]] = VrmMath.SafeNormalize(

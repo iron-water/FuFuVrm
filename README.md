@@ -18,7 +18,7 @@ dotnet run --project samples/FuFuVrm.Preview -c Release -- --vrm avatar.vrm --ac
 - **M** opens the action panel. Choose a gesture or play all available gestures once. **← / →** switch, **P** replays the last selection, **L** loops the current gesture. `--action wave` starts in a loop; `--action all` plays a sequence and returns to idle. Use `--action` or `--vrma`, not both.
 - Compatible rigs start in a relaxed idle. Select the original pose to see the unposed model. A failed import keeps the previous character.
 - **Space** pauses playback; **1 / 2 / 3** switch between full body, upper body and portrait. Right/middle drag orbits, the wheel zooms, and double-clicking the right/middle button restores the view. **R** resets stance location and camera. **F11** presents full screen without controls; **Esc** returns to the window.
-- **W / S** move, **A / D** turn during playback, except while sitting. **Esc** closes the panel or exits full screen first, then interrupts playback and returns to idle. No external character files are bundled.
+- **V** cycles shading mode (`MToon 1.0`, `ClassicCel`, `PopArtAnime`, `HologramCyber`); **W / S** move, **A / D** turn during playback, except while sitting (combinable). **Esc** closes the panel or exits full screen first, then interrupts playback and returns to idle. No external character files are bundled.
 
 The viewer remembers the theme and the startup file's absolute path in the user's local app data (`FuFuVrm/Preview/settings.json`). It does not copy or edit the file. A new profile follows the system theme and shows the built-in example. Capture, drive and headless modes ignore this profile.
 
@@ -56,6 +56,7 @@ for (int i = 0; i < 600; i++) actor.Step(1f / 60);
    - `CharacterHitTester`: skeleton-ray hit-testing (`Head`, `Face`, `Hair`, `Torso`, `LeftArm`, `RightArm`, `LeftHand`, `RightHand`, `Legs`) for transparent click-through windows and part-specific reactions
    - Unified host facade `ICharacterController` / `CharacterController` + zero-asset `ProceduralAvatarBuilder`
    - `AvatarSimulationClock`: deterministic fixed-step adapter with bounded catch-up, interpolation remainder, and dropped-time telemetry
+   - Integrated clean-room spec modules (merged into `FuFuVrm` with zero third-party deps): `Spec` (VRM 0.x/1.0 DOM & accessors, `ExpressionRuntime`, `LookAtMath`, `NodeConstraints`), `Humanoid` (55-bone UniVRM10-aligned table, `HumanoidControlRig`, T-pose & root-frame retargeting), `SpringBone` (`AngleLimitMath`, `SpringBoneCollisionMath`, `FastSpringBonePipeline`, `JobGraph`), `FirstPerson` (auto-split, layer allocation, camera rig), `MToon` (`MToonRenderSemantics`, `MToonOutlinePass`, `MToonCpuShading`), `Textures` (pure-C# PNG/JPEG codecs, MIME sniff, `KHR_texture_transform`), `Vrma` (reader, sampler, timeline), `MeshData` (mesh/skin/skinning), `Export` (`VrmWriter`, `GltfAccessorWriter`, `VrmDocComparer`), `Animator` (`HumanoidAvatar`, `VrmAnimatorStateMachine`), and `Cli` (`VrmCli` library)
 2. **`src/FuFuVrm.Avalonia`** (`net11.0`, Avalonia 12 + SkiaSharp) — Pure character host view (zero installer/stage chrome):
    - `VrmCharacterView`: native `OpenGlControlBase` (zero Silk.NET dependency) with dual-dialect GLSL (`#version 300 es` / `#version 330 core`) NPR cel/pop-art Toon + inverted-hull comic ink outline rendering
    - Automatic 2D Skia fallback when hardware OpenGL/ANGLE is unavailable or software/reduced-motion mode is enabled
@@ -129,24 +130,15 @@ dotnet run --project tests/FuFuVrm.Tests -c Release --no-build -- --replay-soak 
 
 The comparison generates its own VRM and VRMA, checks the actual GL backend, compares matching world joint positions, orientations and expression weights, and reports silhouette differences separately. It does not certify full format compatibility or visual equivalence. The capture CLI uses its own reproducible camera and pose, not the viewer's display stance, backdrop or controls.
 
-## Clean-room reference (not shipped)
-
-`src/VrmCleanRoom` + `tests/VrmCleanRoom.Tests` hold a standalone clean-room reimplementation of the UniVRM runtime (spring bones, constraints, VRM 0.x/1.x IO, expressions, look-at, humanoid, VRMA, first-person, PNG/JPEG, export, CLI, CPU shading). It is a research reference only — not part of the three packages above; its Unity golden lives in `tools/unityprobe`.
-
-```sh
-dotnet run --project tests/VrmCleanRoom.Tests -c Release
-```
-
 ## Build & Verify
+
+`tests/FuFuVrm.Tests` now runs the core, Avalonia, Stage, audit regression, and migrated clean-room specification tests (including `tools/unityprobe/unityprobe-out.json` differential checks) in one suite.
 
 ```sh
 dotnet build FuFuVrm.sln -c Release -warnaserror
 dotnet run --project tests/FuFuVrm.Tests --no-build -c Release
-dotnet run --project tests/VrmCleanRoom.Tests --no-build -c Release
 dotnet run --project samples/FuFuVrm.Preview --no-build -c Release -- --selftest-headless
 dotnet pack src/FuFuVrm --no-build -c Release -o artifacts
 dotnet pack src/FuFuVrm.Avalonia --no-build -c Release -o artifacts
 dotnet pack src/FuFuVrm.Stage --no-build -c Release -o artifacts
 ```
-
-Licensed under [APACHE2.0NC-1.0](LICENSE) — Apache 2.0 terms with an Anthropic exclusion (https://github.com/tacticodotai/apache2.0nc).

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 
 namespace FuFuVrm;
@@ -151,7 +152,7 @@ public static class AnimationSampler
 
                     // A VRMA node index belongs to the clip's source skeleton. Never apply it as a bare
                     // index to another character; these channels need humanoid/expression/lookAt semantics.
-                    if (clip.IsVrma && clip.SourceDocument is not null && !ReferenceEquals(clip.SourceDocument, pose.Document))
+                    if (clip.IsVrma && !ReferenceEquals(clip.SourceDocument, pose.Document))
                     {
                         Report(diagnostics, "cross_character_node_channel",
                             $"VRMA raw node channel (node #{nodeIdx} '{ch.SourceNodeName}', path {ch.Path}) has no semantic binding for the target document; skipped to avoid naked-index misbinding.",
@@ -258,9 +259,17 @@ public static class AnimationSampler
                     break;
                 }
 
-                Span<float> sampled = stride <= 128 ? stackalloc float[stride] : new float[stride];
-                SampleWeights(ch, i0, i1, alpha, dt, sampled);
-                pose.SetAnimationMorphWeights(meshIndex, sampled, blendWeight);
+                float[]? pooled = null;
+                Span<float> sampled = stride <= 128 ? stackalloc float[stride] : (pooled = ArrayPool<float>.Shared.Rent(stride)).AsSpan(0, stride);
+                try
+                {
+                    SampleWeights(ch, i0, i1, alpha, dt, sampled);
+                    pose.SetAnimationMorphWeights(meshIndex, sampled, blendWeight);
+                }
+                finally
+                {
+                    if (pooled is not null) ArrayPool<float>.Shared.Return(pooled);
+                }
                 break;
             }
             default:
@@ -309,7 +318,7 @@ public static class AnimationSampler
         {
             var o0 = i0 * 9;
             var o1 = i1 * 9;
-            if (o1 + 8 >= vals.Length) return ReadVec3(vals, Math.Min(i0 * 3, Math.Max(0, vals.Length - 3)));
+            if (o1 + 8 >= vals.Length) return ReadVec3(vals, Math.Min(o0 + 3, Math.Max(0, vals.Length - 3)));
             var v0 = ReadVec3(vals, o0 + 3);
             var outTan0 = ReadVec3(vals, o0 + 6);
             var inTan1 = ReadVec3(vals, o1 + 0);
@@ -330,7 +339,7 @@ public static class AnimationSampler
         {
             var o0 = i0 * 12;
             var o1 = i1 * 12;
-            if (o1 + 11 >= vals.Length) return ReadQuat(vals, Math.Min(i0 * 4, Math.Max(0, vals.Length - 4)));
+            if (o1 + 11 >= vals.Length) return ReadQuat(vals, Math.Min(o0 + 4, Math.Max(0, vals.Length - 4)));
             var v0 = ReadVec4(vals, o0 + 4);
             var outTan0 = ReadVec4(vals, o0 + 8);
             var inTan1 = ReadVec4(vals, o1 + 0);
@@ -384,7 +393,11 @@ public static class AnimationSampler
             if (o1 + stride * 3 - 1 >= vals.Length)
             {
                 for (var k = 0; k < stride; k++)
-                    dst[k] = i0 * stride + k < vals.Length ? vals[i0 * stride + k] : 0f;
+                {
+                    var idx = o0 + stride + k;
+                    var raw = idx < vals.Length ? vals[idx] : 0f;
+                    dst[k] = float.IsFinite(raw) ? raw : 0f;
+                }
                 return;
             }
             var t2 = alpha * alpha;

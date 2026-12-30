@@ -11,6 +11,7 @@ internal static unsafe class FrameCaptureGl
 {
     private const int GlFramebuffer = 0x8D40;
     private const int GlFramebufferComplete = 0x8CD5;
+    private const int GlBack = 0x0405;
     private const int GlColorAttachment0 = 0x8CE0;
     private const int GlRgba = 0x1908;
     private const int GlUnsignedByte = 0x1401;
@@ -63,14 +64,14 @@ internal static unsafe class FrameCaptureGl
             return false;
         }
 
-        if (gl.IsReadBufferAvailable)
-            gl.ReadBuffer(GlColorAttachment0);
-
-        // Drain previous errors so the post-read error check belongs to glReadPixels.
+        // Drain previous errors before ReadBuffer so errors reported below belong strictly to readback.
         for (var i = 0; i < 8; i++)
         {
             if (getError() == 0) break;
         }
+
+        if (gl.IsReadBufferAvailable)
+            gl.ReadBuffer(framebuffer == 0 ? GlBack : GlColorAttachment0);
 
         var bottomUp = new byte[checked(width * height * 4)];
         fixed (byte* ptr = bottomUp)

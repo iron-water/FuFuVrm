@@ -37,11 +37,12 @@ public sealed class ArmReachState
     {
         TargetWeight = 0f;
         IsActive = false;
+        PoleHintWorld = null;
     }
 
     public void Step(float deltaSeconds, float blendSharpness = 12f)
     {
-        if (!float.IsFinite(deltaSeconds) || deltaSeconds <= 0 || !float.IsFinite(blendSharpness)) return;
+        if (!float.IsFinite(deltaSeconds) || deltaSeconds <= 0 || !float.IsFinite(blendSharpness) || blendSharpness < 0f) return;
         var factor = VrmMath.ExpDampFactor(blendSharpness, deltaSeconds);
         CurrentWeight += (TargetWeight - CurrentWeight) * factor;
         if (CurrentWeight < 0.0005f && !IsActive)
@@ -110,8 +111,9 @@ public static class TwoBoneIkSolver
         var rawDist = at.Length();
         if (rawDist < 1e-5f) return false;
 
-        var minReach = MathF.Abs(len1 - len2) + 0.005f;
-        var maxReach = (len1 + len2) - 0.005f;
+        var margin = MathF.Min(0.005f, (len1 + len2) * 0.02f);
+        var minReach = MathF.Abs(len1 - len2) + margin;
+        var maxReach = MathF.Max(minReach, (len1 + len2) - margin);
         var clampedDist = Math.Clamp(rawDist, minReach, maxReach);
         var dirToTarget = at / rawDist;
         var effectiveTarget = a + dirToTarget * clampedDist;
@@ -121,9 +123,11 @@ public static class TwoBoneIkSolver
         var sinAlpha = MathF.Sqrt(MathF.Max(0f, 1f - cosAlpha * cosAlpha));
 
         // Pole vector determines elbow bend plane (natural elbow bends slightly back, down, and outward).
+        // Subtract DefaultForwardYawRadians so VRM 0.x elbows bend backward rather than forward into the torso.
+        var facingYaw = pose.RootYawRadians - pose.Document.DefaultForwardYawRadians;
         var defaultPoleOffset = Vector3.Transform(
             new Vector3(side == ArmSide.Left ? 0.35f : -0.35f, -0.55f, -0.45f),
-            Quaternion.CreateFromAxisAngle(Vector3.UnitY, pose.RootYawRadians));
+            Quaternion.CreateFromAxisAngle(Vector3.UnitY, facingYaw));
         var poleWorld = poleHintWorld ?? (a + defaultPoleOffset);
         var toPole = poleWorld - a;
         var bendAxis = toPole - dirToTarget * Vector3.Dot(toPole, dirToTarget);
@@ -162,7 +166,7 @@ public static class TwoBoneIkSolver
         var parentIdx = pose.Document.Nodes[nodeIdx].ParentIndex;
         var parentRot = parentIdx >= 0
             ? VrmMath.ExtractRotation(pose.WorldMatrices[parentIdx])
-            : Quaternion.CreateFromAxisAngle(Vector3.UnitY, pose.RootYawRadians);
+            : VrmMath.ExtractRotation(pose.RootTransform);
 
         var curWorldRot = VrmMath.ExtractRotation(pose.WorldMatrices[nodeIdx]);
         // System.Numerics.Quaternion uses Hamilton order (outer * inner):

@@ -9,9 +9,23 @@ namespace FuFuVrm.Avalonia;
 public sealed class ToonShaderStyle
 {
     public Vector3 LightDirection { get; set; } = Vector3.Normalize(new Vector3(0.42f, 0.62f, 0.78f));
+    public Vector3 LightColor { get; set; } = Vector3.One;
+    public Vector3 AmbientColor { get; set; } = new(0.28f, 0.28f, 0.30f);
     public float ShadowThreshold { get; set; } = 0.08f;
     public float ShadowSmoothness { get; set; } = 0.045f;
     public float ShadowTintStrength { get; set; } = 0.68f;
+
+    /// <summary>When true, uses faithful VRM MToon 1.0 shading (shift/toony/GI/matcap/rim/outline) without stylized tint overrides.</summary>
+    public bool UseFaithfulMToon { get; set; }
+
+    /// <summary>When true, decodes color textures as sRGB and encodes shader output back to sRGB.</summary>
+    public bool EnableSrgb { get; set; }
+
+    /// <summary>Blend factor for overriding material rim/outline colors with style colors (0 = respect authored model colors).</summary>
+    public float StyleOverrideBlend { get; set; } = 1.0f;
+
+    /// <summary>Intensity of the stylized Blinn-Phong highlight crest (0 for faithful MToon).</summary>
+    public float SpecularIntensity { get; set; } = 0.18f;
 
     /// <summary>Primary silhouette rim color (default Miku teal #39C5BB).</summary>
     public Vector3 RimColor { get; set; } = new(0.224f, 0.773f, 0.733f);
@@ -48,6 +62,26 @@ public sealed class ToonShaderStyle
     public bool GroundShadowEnabled { get; set; }
     public float GroundShadowOpacity { get; set; } = 0.32f;
     public Vector3 GroundShadowColor { get; set; } = new(0.05f, 0.07f, 0.12f);
+
+    /// <summary>Faithful, neutral VRM MToon 1.0 / glTF preset honoring authored material colors, widths, rims, and sRGB.</summary>
+    public static ToonShaderStyle CreateMToon() => new()
+    {
+        UseFaithfulMToon = true,
+        EnableSrgb = true,
+        StyleOverrideBlend = 0f,
+        SpecularIntensity = 0f,
+        ShadowThreshold = 0f,
+        ShadowSmoothness = 0.05f,
+        ShadowTintStrength = 1f,
+        RimIntensity = 1f,
+        SecondaryRimIntensity = 0f,
+        OutlineWidth = 1f,
+        HalftoneStrength = 0f,
+        ScanlineStrength = 0f,
+        SaturationBoost = 1f,
+        LightColor = Vector3.One,
+        AmbientColor = new(0.28f, 0.28f, 0.30f)
+    };
 
     public static ToonShaderStyle CreatePopArtAnime() => new();
 

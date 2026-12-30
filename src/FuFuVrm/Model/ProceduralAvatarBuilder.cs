@@ -129,7 +129,7 @@ public static class ProceduralAvatarBuilder
             Matrix4x4.Invert(restWorld[jointNodes[j]], out ibms[j]);
         }
 
-        // Materials (Miku-inspired pop-art palette).
+        // Materials (Miku-inspired pop-art palette; outline widths in metres for worldCoordinates).
         var materials = new List<VrmMaterial>
         {
             new() // 0: Skin
@@ -139,7 +139,8 @@ public static class ProceduralAvatarBuilder
                 ShadeColorFactor = new Vector3(0.86f, 0.72f, 0.72f),
                 RimColorFactor = new Vector3(0.224f, 0.773f, 0.733f),
                 RimPower = 3.8f,
-                OutlineWidth = 0.85f
+                OutlineWidthMode = FuFuVrm.MToon.MToonOutlineWidthMode.WorldCoordinates,
+                OutlineWidth = 0.0042f * 0.85f
             },
             new() // 1: Hair Teal (#39C5BB)
             {
@@ -149,7 +150,8 @@ public static class ProceduralAvatarBuilder
                 EmissiveFactor = new Vector3(0.02f, 0.08f, 0.09f),
                 RimColorFactor = new Vector3(0.55f, 0.98f, 0.96f),
                 RimPower = 2.6f,
-                OutlineWidth = 1.15f
+                OutlineWidthMode = FuFuVrm.MToon.MToonOutlineWidthMode.WorldCoordinates,
+                OutlineWidth = 0.0042f * 1.15f
             },
             new() // 2: Blouse Silver-White
             {
@@ -158,7 +160,8 @@ public static class ProceduralAvatarBuilder
                 ShadeColorFactor = new Vector3(0.54f, 0.62f, 0.76f),
                 RimColorFactor = new Vector3(0.224f, 0.773f, 0.733f),
                 RimPower = 3.2f,
-                OutlineWidth = 1.0f
+                OutlineWidthMode = FuFuVrm.MToon.MToonOutlineWidthMode.WorldCoordinates,
+                OutlineWidth = 0.0042f * 1.0f
             },
             new() // 3: Dark Cyber Outfit (#1D2230)
             {
@@ -167,7 +170,8 @@ public static class ProceduralAvatarBuilder
                 ShadeColorFactor = new Vector3(0.06f, 0.08f, 0.14f),
                 RimColorFactor = new Vector3(1.0f, 0.165f, 0.522f),
                 RimPower = 2.8f,
-                OutlineWidth = 1.05f
+                OutlineWidthMode = FuFuVrm.MToon.MToonOutlineWidthMode.WorldCoordinates,
+                OutlineWidth = 0.0042f * 1.05f
             },
             new() // 4: Neon Magenta Accent (#FF2A85)
             {
@@ -177,7 +181,8 @@ public static class ProceduralAvatarBuilder
                 EmissiveFactor = new Vector3(0.28f, 0.04f, 0.16f),
                 RimColorFactor = new Vector3(1.0f, 0.65f, 0.85f),
                 RimPower = 2.2f,
-                OutlineWidth = 0.9f
+                OutlineWidthMode = FuFuVrm.MToon.MToonOutlineWidthMode.WorldCoordinates,
+                OutlineWidth = 0.0042f * 0.9f
             },
             new() // 5: Glowing Cyan Accents (Eyes / Cuffs / Tie)
             {
@@ -187,7 +192,8 @@ public static class ProceduralAvatarBuilder
                 EmissiveFactor = new Vector3(0.08f, 0.28f, 0.30f),
                 RimColorFactor = new Vector3(0.85f, 1.0f, 1.0f),
                 RimPower = 2.0f,
-                OutlineWidth = 0.75f
+                OutlineWidthMode = FuFuVrm.MToon.MToonOutlineWidthMode.WorldCoordinates,
+                OutlineWidth = 0.0042f * 0.75f
             }
         };
 

@@ -18,7 +18,7 @@ if (args.Length != 0)
     return 2;
 }
 
-var tests = new (string Name, Action Run)[]
+var tests = new List<(string Name, Action Run)>
 {
     ("Actions_DailyMotionCatalog", CharacterActionTests.Catalog),
     ("Actions_LoopReturnInterruptAndReplay", CharacterActionTests.Transitions),
@@ -74,8 +74,10 @@ var tests = new (string Name, Action Run)[]
     ("AnimationSampler_RetargetsRestPoseVrm0FlipAndWeights", TestVrmaRestPoseRetargetAndWeights),
     ("AvatarSimulationClock_FixedStepCatchUpAndTelemetry", AvatarSimulationClockTests.Run),
     ("AvatarSimulationClock_ReplayAt30_60_144Hz", AvatarReplayTests.PresentationRates),
-    ("AvatarSimulationClock_Replay100msPauseWithAndWithoutDrop", AvatarReplayTests.PauseAndCatchUp)
+    ("AvatarSimulationClock_Replay100msPauseWithAndWithoutDrop", AvatarReplayTests.PauseAndCatchUp),
+    ("Audit_RegressionsAndExtendedSpec", AuditRegressionTests.Run)
 };
+FuFuVrm.Tests.Spec.SpecSuiteTests.RunAll((name, body) => tests.Add((name, body)));
 
 var failed = 0;
 foreach (var (name, run) in tests)
@@ -92,7 +94,7 @@ foreach (var (name, run) in tests)
     }
 }
 
-Console.WriteLine($"FuFuVrm.Tests summary: {tests.Length - failed}/{tests.Length} passed.");
+Console.WriteLine($"FuFuVrm.Tests summary: {tests.Count - failed}/{tests.Count} passed.");
 return failed == 0 ? 0 : 1;
 
 static void Assert(bool condition, string message)

@@ -105,6 +105,12 @@ public sealed class AvatarRuntime
         Pose.RootYawRadians = Document.DefaultForwardYawRadians + _currentYawOffsetRadians;
     }
 
+    public void ResetSimulation()
+    {
+        LookAt.Reset();
+        SpringBones.Reset(Pose);
+    }
+
     public void SetExpression(string expressionName, float weight) =>
         Pose.SetExpressionWeight(expressionName, weight);
 
@@ -143,7 +149,8 @@ public sealed class AvatarRuntime
             // The everyday catalog anchors both feet; breathe through the chest, not the world root.
             if (_motionMixer?.BaseAction is null && Document.TryGetHumanoidNode(HumanoidBone.Hips, out var hipsIdx))
             {
-                Pose.LocalTranslations[hipsIdx] += new Vector3(0f, breath * 0.005f, 0f);
+                var parentRot = Pose.GetRestParentWorldRotation(hipsIdx);
+                Pose.LocalTranslations[hipsIdx] += Vector3.Transform(new Vector3(0f, breath * 0.005f, 0f), Quaternion.Inverse(parentRot));
             }
         }
 
@@ -174,15 +181,18 @@ public sealed class AvatarRuntime
         Pose.EvaluateWorldMatrices();
 
         // 6. Smooth 2-Bone Arm IK (left & right independently).
+        var poseMutatedAfterConstraints = false;
         LeftArmReach.Step(dt);
         if (LeftArmReach.CurrentWeight > 0.001f)
-            TwoBoneIkSolver.SolveArm(Pose, ArmSide.Left, LeftArmReach.CurrentWorldPosition, LeftArmReach.CurrentWeight, LeftArmReach.PoleHintWorld);
+            poseMutatedAfterConstraints |= TwoBoneIkSolver.SolveArm(Pose, ArmSide.Left, LeftArmReach.CurrentWorldPosition, LeftArmReach.CurrentWeight, LeftArmReach.PoleHintWorld);
 
         RightArmReach.Step(dt);
         if (RightArmReach.CurrentWeight > 0.001f)
-            TwoBoneIkSolver.SolveArm(Pose, ArmSide.Right, RightArmReach.CurrentWorldPosition, RightArmReach.CurrentWeight, RightArmReach.PoleHintWorld);
+            poseMutatedAfterConstraints |= TwoBoneIkSolver.SolveArm(Pose, ArmSide.Right, RightArmReach.CurrentWorldPosition, RightArmReach.CurrentWeight, RightArmReach.PoleHintWorld);
 
         Drive?.ApplySkeleton();
+        if (poseMutatedAfterConstraints && Document.NodeConstraints.Count > 0)
+            Pose.EvaluateWorldMatrices();
 
         // 7. SpringBone Verlet physics with oscillating breeze, movement trailing drag, and decaying impulses.
         var windPulse = new Vector3(
@@ -191,6 +201,8 @@ public sealed class AvatarRuntime
             AmbientWind.Z * (0.8f + 0.35f * MathF.Sin(_elapsed * 2.4f + 1.1f)));
         var totalForce = windPulse - ExternalVelocity * 2.2f + _transientImpulse;
         SpringBones.Step(Pose, dt, totalForce);
+        if (SpringBones.ChainCount > 0 && Document.NodeConstraints.Count > 0)
+            Pose.EvaluateWorldMatrices();
         _transientImpulse *= MathF.Exp(-8.5f * dt);
         if (_transientImpulse.LengthSquared() < 1e-4f) _transientImpulse = Vector3.Zero;
 
@@ -200,7 +212,15 @@ public sealed class AvatarRuntime
 
     private void UpdateAutoBlink(float dt)
     {
-        if (!EnableAutoBlink) return;
+        if (!EnableAutoBlink)
+        {
+            if (_blinkTimer >= 0f)
+            {
+                _blinkTimer = -1f;
+                Pose.SetExpressionWeight("blink", 0f);
+            }
+            return;
+        }
 
         if (_blinkTimer < 0f)
         {

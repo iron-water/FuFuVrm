@@ -95,7 +95,14 @@ public sealed class CharacterController : ICharacterController
             || manifest.AnimationSlots is null)
             throw new InvalidDataException("Unsupported or invalid character manifest.");
         var warnings = new List<string>();
-        var bytes = File.Exists(modelFile) ? File.ReadAllBytes(modelFile) : null;
+        byte[]? bytes = null;
+        if (File.Exists(modelFile))
+        {
+            var fi = new FileInfo(modelFile);
+            if (fi.Length > GlbContainer.DefaultMaxStreamBytes)
+                throw new InvalidDataException($"Model file exceeds maximum allowed size ({GlbContainer.DefaultMaxStreamBytes} bytes).");
+            bytes = File.ReadAllBytes(modelFile);
+        }
         if (bytes is null)
         {
             if (strict) throw new FileNotFoundException("Manifest model not found.", modelFile);

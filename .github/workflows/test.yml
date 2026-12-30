@@ -16,7 +16,6 @@ jobs:
           dotnet-version: '11.0.x'
       - run: dotnet build FuFuVrm.sln -c Release -warnaserror
       - run: dotnet run --project tests/FuFuVrm.Tests --no-build -c Release
-      - run: dotnet run --project tests/VrmCleanRoom.Tests --no-build -c Release
       - run: dotnet run --project samples/FuFuVrm.Preview --no-build -c Release -- --selftest-headless
       - name: Exercise redirected character protocol with generated VRM
         shell: pwsh

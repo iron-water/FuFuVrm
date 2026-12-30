@@ -11,6 +11,9 @@ public sealed class ExpressionController
     private readonly Dictionary<string, float> _speechWeights = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, float> _manualOverrides = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _aliases = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, float> _targets = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _allKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _removeKeys = [];
 
     private CharacterMood _baseMood = CharacterMood.Neutral;
     private CharacterMood? _transientMood;
@@ -59,8 +62,13 @@ public sealed class ExpressionController
 
     public void ClearManualOverrides() => _manualOverrides.Clear();
 
-    public float GetWeight(string expressionName) =>
-        MathF.Max(_currentWeights.GetValueOrDefault(expressionName), _speechWeights.GetValueOrDefault(expressionName));
+    public float GetWeight(string expressionName)
+    {
+        var key = ResolveAlias(expressionName);
+        return MathF.Max(
+            MathF.Max(_currentWeights.GetValueOrDefault(expressionName), _currentWeights.GetValueOrDefault(key)),
+            MathF.Max(_speechWeights.GetValueOrDefault(expressionName), _speechWeights.GetValueOrDefault(key)));
+    }
 
     /// <summary>
     /// Reads the pose-level resolved weight for an expression (combines the host controller layer with
@@ -91,14 +99,15 @@ public sealed class ExpressionController
             }
         }
 
-        // Compute target weight table for this frame.
-        var targets = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+        // Reuse scratch collections to stay allocation-free at 60+ Hz.
+        var targets = _targets;
+        targets.Clear();
         ApplyMoodTargets(EffectiveMood, targets);
 
         foreach (var (name, w) in _manualOverrides)
             targets[ResolveAlias(name)] = w;
 
-        // Auto blink (suppressed slightly during Sleepy/Happy closed-eye moods so eyelids don't over-collapse).
+        // Auto blink (suppressed during Sleepy so eyelids stay relaxed/half-closed).
         if (!float.IsFinite(_nextBlinkIn)) _nextBlinkIn = 2.9f;
         if (!float.IsFinite(_blinkTimer)) _blinkTimer = -1f;
         var blink = UpdateAutoBlink(deltaSeconds);
@@ -108,26 +117,25 @@ public sealed class ExpressionController
             targets[blinkKey] = MathF.Max(targets.GetValueOrDefault(blinkKey), blink);
         }
 
-        foreach (var key in targets.Keys.ToArray())
+        _removeKeys.Clear();
+        foreach (var (key, value) in targets)
         {
-            var value = targets[key];
-            if (!float.IsFinite(value))
-            {
-                targets.Remove(key);
-                continue;
-            }
+            if (!float.IsFinite(value)) { _removeKeys.Add(key); continue; }
             var clamped = Math.Clamp(value, 0f, 1f);
-            if (clamped <= 1e-5f) targets.Remove(key);
+            if (clamped <= 1e-5f) _removeKeys.Add(key);
             else targets[key] = clamped;
         }
+        foreach (var key in _removeKeys) targets.Remove(key);
 
         // Smoothly damp all active and fading channels.
         var sharpness = float.IsFinite(_blendSharpness) ? _blendSharpness : 12f;
         var factor = VrmMath.ExpDampFactor(sharpness, deltaSeconds);
         if (!float.IsFinite(factor)) factor = 1f;
         factor = Math.Clamp(factor, 0f, 1f);
-        var keys = new HashSet<string>(_currentWeights.Keys, StringComparer.OrdinalIgnoreCase);
-        keys.UnionWith(targets.Keys);
+        var keys = _allKeys;
+        keys.Clear();
+        foreach (var k in _currentWeights.Keys) keys.Add(k);
+        foreach (var k in targets.Keys) keys.Add(k);
 
         pose.ClearHostExpressionWeights();
         foreach (var key in keys)

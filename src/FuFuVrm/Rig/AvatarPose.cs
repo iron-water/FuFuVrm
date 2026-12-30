@@ -9,6 +9,9 @@ namespace FuFuVrm;
 public sealed class AvatarPose
 {
     private readonly int[] _topologicalOrder;
+    private readonly int[] _constraintOrder;
+    private readonly Stack<int> _subtreeStack = new();
+    private readonly Dictionary<int, float[]> _animationMorphPool = new();
     private readonly Quaternion[] _restWorldRotations;
     private readonly Quaternion[] _restParentWorldRotations;
     private readonly Dictionary<string, float> _expressionWeights = new(StringComparer.OrdinalIgnoreCase);
@@ -32,6 +35,7 @@ public sealed class AvatarPose
         LocalScales = new Vector3[count];
         WorldMatrices = new Matrix4x4[count];
         _topologicalOrder = BuildTopologicalOrder(document.Nodes);
+        _constraintOrder = BuildConstraintOrder(document.NodeConstraints);
         _restWorldRotations = new Quaternion[count];
         _restParentWorldRotations = new Quaternion[count];
         ComputeLocalRestRotations(document.Nodes, _topologicalOrder, _restWorldRotations, _restParentWorldRotations);
@@ -213,13 +217,78 @@ public sealed class AvatarPose
     /// Writes per-mesh morph weights sampled from a plain glTF <c>weights</c> channel. Stored in the
     /// per-frame animation layer and cleared by <see cref="ResetToRestPose"/>.
     /// </summary>
+    internal int[] GetConstraintOrder() => _constraintOrder;
+
+    private static int[] BuildConstraintOrder(IReadOnlyList<VrmNodeConstraint> constraints)
+    {
+        var count = constraints.Count;
+        if (count <= 1) return count == 1 ? [0] : [];
+
+        // Kahn topological sort so A -> B -> C always evaluates source before dependent target.
+        var producers = new Dictionary<int, List<int>>();
+        for (var i = 0; i < count; i++)
+        {
+            var t = constraints[i].TargetNodeIndex;
+            if (!producers.TryGetValue(t, out var list))
+            {
+                list = [];
+                producers[t] = list;
+            }
+            list.Add(i);
+        }
+
+        var inDegree = new int[count];
+        var adj = new List<int>[count];
+        for (var i = 0; i < count; i++)
+        {
+            adj[i] = [];
+            if (producers.TryGetValue(constraints[i].SourceNodeIndex, out var deps))
+            {
+                foreach (var dep in deps)
+                {
+                    if (dep == i) continue;
+                    adj[dep].Add(i);
+                    inDegree[i]++;
+                }
+            }
+        }
+
+        var order = new List<int>(count);
+        var queue = new Queue<int>();
+        for (var i = 0; i < count; i++)
+            if (inDegree[i] == 0) queue.Enqueue(i);
+
+        while (queue.Count > 0)
+        {
+            var u = queue.Dequeue();
+            order.Add(u);
+            foreach (var v in adj[u])
+                if (--inDegree[v] == 0) queue.Enqueue(v);
+        }
+
+        // Cycles (invalid per spec) append remaining entries in authored order so we never drop them silently.
+        if (order.Count < count)
+        {
+            var seen = new bool[count];
+            foreach (var idx in order) seen[idx] = true;
+            for (var i = 0; i < count; i++)
+                if (!seen[i]) order.Add(i);
+        }
+        return order.ToArray();
+    }
+
     public void SetAnimationMorphWeights(int meshIndex, ReadOnlySpan<float> weights, float blendWeight)
     {
         if (meshIndex < 0 || meshIndex >= _meshMorphWeights.Length || weights.IsEmpty || !float.IsFinite(blendWeight)) return;
         var target = _meshMorphWeights[meshIndex];
         if (!_animationMorphWeights.TryGetValue(meshIndex, out var anim))
         {
-            anim = new float[target.Length];
+            if (!_animationMorphPool.TryGetValue(meshIndex, out anim!))
+            {
+                anim = new float[target.Length];
+                _animationMorphPool[meshIndex] = anim;
+            }
+            Array.Clear(anim);
             var defaults = Document.Meshes[meshIndex].DefaultMorphWeights;
             for (var i = 0; i < Math.Min(anim.Length, defaults.Length); i++)
             {
@@ -365,20 +434,28 @@ public sealed class AvatarPose
 
     public void EvaluateSubtreeWorldMatrices(int startNodeIndex)
     {
-        if (startNodeIndex < 0 || startNodeIndex >= Document.Nodes.Count) return;
-        var stack = new Stack<int>();
+        var count = Document.Nodes.Count;
+        if ((uint)startNodeIndex >= (uint)count) return;
+        var stack = _subtreeStack;
+        stack.Clear();
         stack.Push(startNodeIndex);
         var root = RootTransform;
-        while (stack.Count > 0)
+        var steps = 0;
+        while (stack.Count > 0 && steps++ < count)
         {
             var idx = stack.Pop();
+            if ((uint)idx >= (uint)count) continue;
             SanitizeLocalTransform(idx);
             var local = VrmMath.ComposeTrs(LocalTranslations[idx], LocalRotations[idx], LocalScales[idx]);
             var parent = Document.Nodes[idx].ParentIndex;
             WorldMatrices[idx] = parent >= 0 ? local * WorldMatrices[parent] : local * root;
             var children = Document.Nodes[idx].Children;
             for (var c = children.Length - 1; c >= 0; c--)
-                stack.Push(children[c]);
+            {
+                var child = children[c];
+                if ((uint)child < (uint)count && Document.Nodes[child].ParentIndex == idx)
+                    stack.Push(child);
+            }
         }
     }
 

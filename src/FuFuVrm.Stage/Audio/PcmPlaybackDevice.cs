@@ -48,6 +48,7 @@ public sealed class PcmPlaybackDevice : IInterruptiblePlayback, IDisposable
     private bool _disposed;
     private GCHandle _headerLifetime;
     public uint LastStopError { get; private set; }
+    public uint LastPositionError { get; private set; }
     private int _sampleRate;
     private long _totalSamples;
     private long _lastReportedSamples;
@@ -230,7 +231,11 @@ public sealed class PcmPlaybackDevice : IInterruptiblePlayback, IDisposable
 
     ~PcmPlaybackDevice()
     {
-        if (_handle != IntPtr.Zero || _bufferPin.IsAllocated) CleanupDeviceLocked();
+        lock (_gate)
+        {
+            if (_handle != IntPtr.Zero || _bufferPin.IsAllocated || _headerLifetime.IsAllocated)
+                CleanupDeviceLocked();
+        }
     }
 
     private bool IsRunningLocked()
@@ -252,7 +257,9 @@ public sealed class PcmPlaybackDevice : IInterruptiblePlayback, IDisposable
 
         // waveOutGetPosition requires wType to be initialised by the caller before the call.
         var time = new MmTime { Type = TimeSamples };
-        if (WaveOutGetPosition(_handle, ref time, (uint)Marshal.SizeOf<MmTime>()) == 0)
+        var posErr = WaveOutGetPosition(_handle, ref time, (uint)Marshal.SizeOf<MmTime>());
+        LastPositionError = posErr;
+        if (posErr == 0)
         {
             var position = time.Type switch
             {
@@ -289,9 +296,9 @@ public sealed class PcmPlaybackDevice : IInterruptiblePlayback, IDisposable
                 (uint)Marshal.SizeOf<WaveHdr>())) != 0) return false;
             _headerPrepared = false;
             if ((LastStopError = WaveOutClose(_handle)) != 0) return false;
+            _handle = IntPtr.Zero;
         }
 
-        _handle = IntPtr.Zero;
         _headerPrepared = false;
         Header = default;
         if (_bufferPin.IsAllocated) _bufferPin.Free();

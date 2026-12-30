@@ -67,7 +67,20 @@ public sealed class PixelNeonStageCanvas : Control
     /// <summary>Normalized Y position (0..1) of the circular radial EQ spectrum behind the character.</summary>
     public float SpectrumAnchorY { get; set; } = 0.53f;
 
-    public bool ReducedMotion { get; set; }
+    private bool _reducedMotion;
+    public bool ReducedMotion
+    {
+        get => _reducedMotion;
+        set
+        {
+            if (_reducedMotion == value) return;
+            _reducedMotion = value;
+            if (value)
+                _currentPalette = _targetPalette;
+            SyncTimer();
+            InvalidateVisual();
+        }
+    }
     public float ExternalPulse { get; set; }
 
     public StageMood Mood
@@ -77,7 +90,7 @@ public sealed class PixelNeonStageCanvas : Control
         {
             _mood = value;
             _targetPalette = StageThemePalette.ForMood(value);
-            if (ReducedMotion)
+            if (_reducedMotion)
                 _currentPalette = _targetPalette;
             InvalidateVisual();
         }
@@ -97,7 +110,16 @@ public sealed class PixelNeonStageCanvas : Control
             _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
             _timer.Tick += OnTick;
         }
-        _timer.Start();
+        SyncTimer();
+    }
+
+    private void SyncTimer()
+    {
+        if (_timer is null) return;
+        if (!_reducedMotion && VisualRoot is not null)
+            _timer.Start();
+        else
+            _timer.Stop();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
@@ -112,12 +134,11 @@ public sealed class PixelNeonStageCanvas : Control
         var dt = (float)(now - _lastTick);
         _lastTick = now;
 
-        if (!ReducedMotion)
-        {
-            _elapsed += Math.Clamp(dt, 0f, 0.05f);
-            ExternalPulse = MathF.Max(0f, ExternalPulse - dt * 2.2f);
-        }
+        if (_reducedMotion || !IsEffectivelyVisible)
+            return;
 
+        _elapsed += Math.Clamp(dt, 0f, 0.05f);
+        ExternalPulse = MathF.Max(0f, ExternalPulse - dt * 2.2f);
         _currentPalette = StageThemePalette.Lerp(_currentPalette, _targetPalette, Math.Clamp(dt * 4.5f, 0f, 1f));
         InvalidateVisual();
     }

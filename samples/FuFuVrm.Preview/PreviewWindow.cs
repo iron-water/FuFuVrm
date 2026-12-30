@@ -22,9 +22,18 @@ internal sealed partial class PreviewWindow : Window
     private ViewerPreferences _settings = ViewerPreferences.Load(ViewerPreferences.FilePath);
     private readonly VrmCharacterView _view = new()
     {
-        ShaderStyle = ToonShaderStyle.CreateClassicCel(), ClipToBounds = true,
+        ShaderStyle = ToonShaderStyle.CreateMToon(), ClipToBounds = true,
         PauseWhenHidden = true, TrackPointerWithLookAt = false
     };
+    private readonly HashSet<Key> _heldMoveKeys = [];
+    private int _renderStyleIndex;
+    private static readonly (string Label, Func<ToonShaderStyle> Factory)[] RenderStyles =
+    [
+        ("MToon 1.0", ToonShaderStyle.CreateMToon),
+        ("经典赛璐璐", ToonShaderStyle.CreateClassicCel),
+        ("波普霓虹", ToonShaderStyle.CreatePopArtAnime),
+        ("全息赛博", ToonShaderStyle.CreateHologramCyber)
+    ];
     private readonly Grid _stage = new() { ClipToBounds = true };
     private readonly StudioBackdrop _backdrop = new() { IsHitTestVisible = false };
     private readonly Grid _header = new() { ColumnDefinitions = new("Auto,*,Auto"), Margin = new(24, 16, 24, 4) };
@@ -159,8 +168,19 @@ internal sealed partial class PreviewWindow : Window
             foreach (var b in _frames.Values) b.Padding = compact ? new(4, 0) : new(14, 0);
         };
         AddHandler(KeyDownEvent, Keys, RoutingStrategies.Tunnel);
-        KeyUp += (_, e) => { if (e.Key is Key.W or Key.A or Key.S or Key.D) _view.Runtime.Locomotion.Stop(); };
-        Deactivated += (_, _) => _view.Runtime.Locomotion.Stop();
+        KeyUp += (_, e) =>
+        {
+            if (e.Key is Key.W or Key.A or Key.S or Key.D)
+            {
+                _heldMoveKeys.Remove(e.Key);
+                ApplyHeldMovement();
+            }
+        };
+        Deactivated += (_, _) =>
+        {
+            _heldMoveKeys.Clear();
+            _view.Runtime.Locomotion.Stop();
+        };
         PropertyChanged += (_, e) => { if (e.Property == WindowStateProperty) SyncPlayback(); };
         DragDrop.SetAllowDrop(this, true);
         DragDrop.AddDragOverHandler(this, (_, e) =>
@@ -188,7 +208,9 @@ internal sealed partial class PreviewWindow : Window
             if (_choices.Length == 0)
             {
                 Present(null, action);
-                if (model is null) Notify("默认角色或动作无法打开，暂用内置示例。可在角色信息中更换默认角色。", true);
+                Notify(model is null
+                    ? "默认角色或动作无法打开，暂用内置示例。可在角色信息中更换默认角色。"
+                    : "指定的角色或动作无法打开，暂用内置示例。", true);
             }
             _view.IsVisible = true;
             if (tour) PlayAll();
@@ -414,6 +436,22 @@ internal sealed partial class PreviewWindow : Window
         }
         details.Children.Add(_style.Label($"{doc.HumanoidBones.Count} 人形骨   ·   {triangles:N0} 三角面   ·   {doc.Expressions.Count} 表情", 13));
         details.Children.Add(_style.Label($"{doc.Materials.Count} 材质   ·   {doc.Textures.Count} 纹理   ·   {backend.BackendKind}", 13));
+        var styleRow = Row(4, _style.Label("着色：", 13, _style.Muted));
+        for (var i = 0; i < RenderStyles.Length; i++)
+        {
+            var idx = i;
+            var (label, _) = RenderStyles[i];
+            var btn = new Button
+            {
+                Content = label,
+                Padding = new Thickness(6, 2),
+                FontSize = 11,
+                Background = idx == _renderStyleIndex ? _style.Selection : Brushes.Transparent
+            };
+            btn.Click += (_, _) => SetRenderStyle(idx);
+            styleRow.Children.Add(btn);
+        }
+        details.Children.Add(new ScrollViewer { Content = styleRow, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto });
         var flyout = new Flyout
         {
             Content = new ScrollViewer { Content = details, MaxHeight = Math.Max(180, ClientSize.Height - 110) },
@@ -445,8 +483,8 @@ internal sealed partial class PreviewWindow : Window
         details.Children.Add(_style.Label("L 单次或循环    Esc 退出全屏或回待机", 13));
         details.Children.Add(_style.Label("空格 播放或暂停     1 / 2 / 3 取景", 13));
         details.Children.Add(_style.Label("W / S 前后走    A / D 转向    R 复位", 13));
-        details.Children.Add(_style.Label("Ctrl+M 打开 VRMA     F11 全屏展示", 13));
-        details.Children.Add(_style.Label("T 切换明暗     外观菜单可跟随系统", 13));
+        details.Children.Add(_style.Label("V 切换着色    Ctrl+M 打开 VRMA", 13));
+        details.Children.Add(_style.Label("F11 全屏展示    T 切换明暗", 13));
         flyout.ShowAt(_info);
     }
 
@@ -466,6 +504,7 @@ internal sealed partial class PreviewWindow : Window
         {
             case Key.F11: TogglePresentation(); break;
             case Key.T: SetTheme(ActualThemeVariant == ThemeVariant.Dark ? ViewerTheme.Light : ViewerTheme.Dark); break;
+            case Key.V: SetRenderStyle((_renderStyleIndex + 1) % RenderStyles.Length); break;
             case Key.Space: TogglePlayback(); break;
             case Key.M when !_presenting: ToggleActions(); break;
             case Key.Left: Cycle(-1); break;
@@ -478,10 +517,10 @@ internal sealed partial class PreviewWindow : Window
             case Key.R: Reset(); break;
             case Key.I when !_presenting: Details(); break;
             case Key.W or Key.S or Key.A or Key.D when _view.Controller.Actions.Current == CharacterAction.Sit: break;
-            case Key.W when _playing: gait.SetTarget(new(0, 0, .5f), yaw); break;
-            case Key.S when _playing: gait.SetTarget(new(0, 0, -.5f), yaw); break;
-            case Key.A when _playing: gait.SetTarget(Vector3.Zero, yaw - 45); break;
-            case Key.D when _playing: gait.SetTarget(Vector3.Zero, yaw + 45); break;
+            case Key.W or Key.S or Key.A or Key.D when _playing:
+                _heldMoveKeys.Add(e.Key);
+                ApplyHeldMovement();
+                break;
             case Key.Escape when _presenting: TogglePresentation(); break;
             case Key.Escape:
                 gait.Stop();
@@ -491,6 +530,31 @@ internal sealed partial class PreviewWindow : Window
             default: return;
         }
         e.Handled = true;
+    }
+
+    private void ApplyHeldMovement()
+    {
+        var gait = _view.Runtime.Locomotion;
+        if (!_playing || _heldMoveKeys.Count == 0 || _view.Controller.Actions.Current == CharacterAction.Sit)
+        {
+            gait.Stop();
+            return;
+        }
+        var z = (_heldMoveKeys.Contains(Key.W) ? 0.5f : 0f) - (_heldMoveKeys.Contains(Key.S) ? 0.5f : 0f);
+        var turn = (_heldMoveKeys.Contains(Key.D) ? 45f : 0f) - (_heldMoveKeys.Contains(Key.A) ? 45f : 0f);
+        gait.SetTarget(new Vector3(0f, 0f, z), _view.Runtime.CurrentTurnYawDegrees + turn);
+    }
+
+    private void SetRenderStyle(int index)
+    {
+        _renderStyleIndex = Math.Clamp(index, 0, RenderStyles.Length - 1);
+        var (label, factory) = RenderStyles[_renderStyleIndex];
+        var next = factory();
+        next.GroundShadowEnabled = true;
+        next.GroundShadowOpacity = .19f;
+        _view.ShaderStyle = next;
+        _view.RequestRedraw();
+        Notify($"着色模式：{label}", seconds: 1.6);
     }
 
     private void Notify(string message, bool error = false, double seconds = 6)

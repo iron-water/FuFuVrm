@@ -27,8 +27,17 @@ public sealed class LookAtSolver
     public float EyeYawDegrees { get; private set; }
     public float EyePitchDegrees { get; private set; }
 
-    public float HeadFollowWeight { get; set; } = 0.65f;
-    public float EyeFollowWeight { get; set; } = 0.85f;
+    public float HeadFollowWeight
+    {
+        get => field;
+        set { if (float.IsFinite(value)) field = Math.Clamp(value, 0f, 1f); }
+    } = 0.65f;
+
+    public float EyeFollowWeight
+    {
+        get => field;
+        set { if (float.IsFinite(value)) field = Math.Clamp(value, 0f, 1f); }
+    } = 1.0f;
 
     /// <summary>Damping sharpness of the head/neck channel (lower = slower head follow).</summary>
     public float DampingSharpness { get; set; } = 10f;
@@ -55,6 +64,12 @@ public sealed class LookAtSolver
         var headPos = pose.TryGetHumanoidWorldPosition(HumanoidBone.Head, out var hp)
             ? hp
             : new Vector3(0f, 1.45f, 0f);
+        if (pose.Document.TryGetHumanoidNode(HumanoidBone.Head, out var headNodeIdx) &&
+            spec.OffsetFromHeadBone.LengthSquared() > 1e-10f)
+        {
+            var headRot = VrmMath.ExtractRotation(pose.WorldMatrices[headNodeIdx]);
+            headPos += Vector3.Transform(spec.OffsetFromHeadBone * pose.RootScale, headRot);
+        }
 
         var deltaWorld = worldTarget - headPos;
         if (!IsFinite(deltaWorld) || deltaWorld.LengthSquared() < 1e-5f)
@@ -73,12 +88,15 @@ public sealed class LookAtSolver
             return;
         }
 
-        // VRM 0.x faces -Z in local rig space while VRM 1.0 faces +Z; RootYawRadians already rotated +Z toward viewer.
-        var yawRad = MathF.Atan2(local.X, MathF.Max(0.25f, local.Z));
-        var pitchRad = MathF.Asin(Math.Clamp(local.Y, -0.95f, 0.95f));
+        // Full signed azimuth avoids folding targets behind the character back to 0°.
+        var yawRad = MathF.Atan2(local.X, local.Z);
+        var horiz = MathF.Sqrt(local.X * local.X + local.Z * local.Z);
+        var pitchRad = MathF.Atan2(local.Y, MathF.Max(1e-5f, horiz));
 
-        TargetYawDegrees = Math.Clamp(yawRad * VrmMath.RadToDeg, -spec.HeadMaxYawDegrees, spec.HeadMaxYawDegrees);
-        TargetPitchDegrees = Math.Clamp(pitchRad * VrmMath.RadToDeg, -spec.HeadMaxPitchDegrees, spec.HeadMaxPitchDegrees);
+        var maxYaw = MathF.Max(0f, spec.HeadMaxYawDegrees);
+        var maxPitch = MathF.Max(0f, spec.HeadMaxPitchDegrees);
+        TargetYawDegrees = Math.Clamp(yawRad * VrmMath.RadToDeg, -maxYaw, maxYaw);
+        TargetPitchDegrees = Math.Clamp(pitchRad * VrmMath.RadToDeg, -maxPitch, maxPitch);
     }
 
     /// <summary>Clears the target and snaps both the eye and head/neck channels back to rest immediately.</summary>
@@ -131,31 +149,41 @@ public sealed class LookAtSolver
 
         var spec = pose.Document.LookAt;
         var forwardSign = pose.Document.Metadata.SpecVersion == VrmSpecVersion.Vrm0 ? -1f : 1f;
-        var headYawDegrees = CurrentYawDegrees * overrideFactor;
-        var headPitchDegrees = CurrentPitchDegrees * overrideFactor;
-        var headYawRad = headYawDegrees * HeadFollowWeight * VrmMath.DegToRad;
-        var headPitchRad = -headPitchDegrees * HeadFollowWeight * VrmMath.DegToRad * forwardSign;
+        var headYawApplied = CurrentYawDegrees * HeadFollowWeight;
+        var headPitchApplied = CurrentPitchDegrees * HeadFollowWeight;
+        var headYawRad = headYawApplied * overrideFactor * VrmMath.DegToRad;
+        var headPitchRad = -headPitchApplied * overrideFactor * VrmMath.DegToRad * forwardSign;
 
+        var neckApplied = false;
+        var headApplied = false;
         if (pose.Document.TryGetHumanoidNode(HumanoidBone.Neck, out var neckIdx))
         {
             var qNeck = Quaternion.CreateFromYawPitchRoll(headYawRad * 0.35f, headPitchRad * 0.35f, 0f);
             pose.LocalRotations[neckIdx] = VrmMath.SafeNormalize(pose.LocalRotations[neckIdx] * qNeck);
+            neckApplied = true;
         }
 
         if (pose.Document.TryGetHumanoidNode(HumanoidBone.Head, out var headIdx))
         {
             var qHead = Quaternion.CreateFromYawPitchRoll(headYawRad * 0.65f, headPitchRad * 0.65f, 0f);
             pose.LocalRotations[headIdx] = VrmMath.SafeNormalize(pose.LocalRotations[headIdx] * qHead);
+            headApplied = true;
         }
 
-        if (pose.TryApplyMappedGaze(EyeYawDegrees, EyePitchDegrees,
+        // Subtract the fraction already turned by neck/head (scaled by overrideFactor) so combined
+        // head+eye gaze reaches the target without overshooting ~150%.
+        var headShare = (neckApplied ? 0.35f : 0f) + (headApplied ? 0.65f : 0f);
+        var residualEyeYaw = EyeYawDegrees - headYawApplied * headShare * overrideFactor;
+        var residualEyePitch = EyePitchDegrees - headPitchApplied * headShare * overrideFactor;
+
+        if (pose.TryApplyMappedGaze(residualEyeYaw, residualEyePitch,
             float.IsFinite(EyeFollowWeight) ? Math.Clamp(EyeFollowWeight, 0f, 1f) : 0f)) return;
 
-        var eyeYawMax = MathF.Min(spec.HorizontalInnerMaxDegrees, spec.HorizontalOuterMaxDegrees);
-        var eyePitchUp = spec.VerticalUpMaxDegrees;
-        var eyePitchDown = spec.VerticalDownMaxDegrees;
-        var eyeYawDegrees = EyeYawDegrees * overrideFactor;
-        var eyePitchDegrees = EyePitchDegrees * overrideFactor;
+        var eyeYawMax = MathF.Max(0f, MathF.Min(spec.HorizontalInnerMaxDegrees, spec.HorizontalOuterMaxDegrees));
+        var eyePitchUp = MathF.Max(0f, spec.VerticalUpMaxDegrees);
+        var eyePitchDown = MathF.Max(0f, spec.VerticalDownMaxDegrees);
+        var eyeYawDegrees = residualEyeYaw * overrideFactor;
+        var eyePitchDegrees = residualEyePitch * overrideFactor;
         var clampedEyeYaw = Math.Clamp(eyeYawDegrees * EyeFollowWeight, -eyeYawMax, eyeYawMax) * VrmMath.DegToRad;
         var clampedEyePitch = -Math.Clamp(eyePitchDegrees * EyeFollowWeight, -eyePitchDown, eyePitchUp) * VrmMath.DegToRad * forwardSign;
         var qEye = Quaternion.CreateFromYawPitchRoll(clampedEyeYaw, clampedEyePitch, 0f);

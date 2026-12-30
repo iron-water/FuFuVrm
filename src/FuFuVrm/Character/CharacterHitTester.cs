@@ -39,17 +39,26 @@ public static class CharacterHitTester
         var doc = pose.Document;
 
         // Head & Face (front hemisphere of head distinguishes Face poke vs top/side Head pat).
-        if (pose.TryGetHumanoidWorldPosition(HumanoidBone.Head, out var headPos))
+        if (pose.Document.TryGetHumanoidNode(HumanoidBone.Head, out var headNode))
         {
+            var headPos = pose.GetNodeWorldPosition(headNode);
             var headCenter = headPos + new Vector3(0f, 0.06f * pose.RootScale, 0f);
-            var forward = Vector3.Transform(Vector3.UnitZ, Quaternion.CreateFromAxisAngle(Vector3.UnitY, pose.RootYawRadians));
+            // Subtract DefaultForwardYawRadians so VRM 0.x faces toward the camera (+Z),
+            // and apply live head delta relative to rest world orientation.
+            var facingYaw = pose.RootYawRadians - doc.DefaultForwardYawRadians;
+            var baseForward = Vector3.Transform(Vector3.UnitZ, Quaternion.CreateFromAxisAngle(Vector3.UnitY, facingYaw));
+            var headRot = VrmMath.ExtractRotation(pose.WorldMatrices[headNode]);
+            var restHeadRot = Quaternion.CreateFromAxisAngle(Vector3.UnitY, pose.RootYawRadians) * pose.GetRestWorldRotation(headNode);
+            var headDelta = VrmMath.SafeNormalize(headRot * Quaternion.Inverse(restHeadRot));
+            var forward = VrmMath.SafeNormalize(Vector3.Transform(baseForward, headDelta), baseForward);
             TestSphere(headCenter + forward * (0.055f * pose.RootScale), 0.095f, CharacterHitPart.Face);
             TestSphere(headCenter, 0.14f, CharacterHitPart.Head);
         }
 
         // Torso & Skirt.
         if (pose.TryGetHumanoidWorldPosition(HumanoidBone.Hips, out var hipsPos) &&
-            pose.TryGetHumanoidWorldPosition(HumanoidBone.UpperChest, out var chestPos))
+            (pose.TryGetHumanoidWorldPosition(HumanoidBone.UpperChest, out var chestPos) ||
+             pose.TryGetHumanoidWorldPosition(HumanoidBone.Chest, out chestPos)))
         {
             TestCapsule(hipsPos - new Vector3(0f, 0.14f * pose.RootScale, 0f), chestPos + new Vector3(0f, 0.07f * pose.RootScale, 0f), 0.145f, CharacterHitPart.Torso);
         }
@@ -70,12 +79,13 @@ public static class CharacterHitTester
             pose.TryGetHumanoidWorldPosition(HumanoidBone.RightFoot, out var rf))
             TestCapsule(rul, rf, 0.075f, CharacterHitPart.Legs);
 
-        // SpringBone hair / twin-tails.
+        // SpringBone hair / twin-tails (use per-joint radius when authored).
         foreach (var chain in doc.SpringBoneChains)
         {
-            var r = MathF.Max(0.045f, chain.HitRadius * 1.45f);
             for (var i = 0; i < chain.JointNodeIndices.Length - 1; i++)
             {
+                var jointRadius = i < chain.Joints.Length ? chain.Joints[i].HitRadius : chain.HitRadius;
+                var r = MathF.Max(0.045f, jointRadius * 1.45f);
                 var a = pose.GetNodeWorldPosition(chain.JointNodeIndices[i]);
                 var b = pose.GetNodeWorldPosition(chain.JointNodeIndices[i + 1]);
                 TestCapsule(a, b, r, CharacterHitPart.Hair);
@@ -174,57 +184,52 @@ public static class CharacterHitTester
 
     private static bool TryIntersectCapsule(Vector3 ro, Vector3 rd, Vector3 a, Vector3 b, float radius, out float dist, out Vector3 hit)
     {
-        // Fast closest-approach distance between ray (ro + t*rd) and segment [a, b].
-        var u = rd;
-        var v = b - a;
-        var w = ro - a;
-        var uu = Vector3.Dot(u, u);
-        var uv = Vector3.Dot(u, v);
-        var vv = Vector3.Dot(v, v);
-        var uw = Vector3.Dot(u, w);
-        var vw = Vector3.Dot(v, w);
-        var denom = uu * vv - uv * uv;
+        dist = float.PositiveInfinity;
+        hit = Vector3.Zero;
+        var ab = b - a;
+        var abLenSq = ab.LengthSquared();
+        if (abLenSq < 1e-8f)
+            return TryIntersectSphere(ro, rd, a, radius, out dist, out hit);
 
-        float sc, tc;
-        if (denom < 1e-6f)
-        {
-            sc = 0f;
-            tc = vv > 1e-6f ? Math.Clamp(vw / vv, 0f, 1f) : 0f;
-        }
-        else
-        {
-            sc = (uv * vw - vv * uw) / denom;
-            tc = (uu * vw - uv * uw) / denom;
-            if (tc < 0f)
-            {
-                tc = 0f;
-                sc = MathF.Max(0f, -uw / uu);
-            }
-            else if (tc > 1f)
-            {
-                tc = 1f;
-                sc = MathF.Max(0f, (uv - uw) / uu);
-            }
-            else if (sc < 0f)
-            {
-                sc = 0f;
-                tc = vv > 1e-6f ? Math.Clamp(vw / vv, 0f, 1f) : 0f;
-            }
-        }
+        var abLen = MathF.Sqrt(abLenSq);
+        var axis = ab / abLen;
+        var bestT = float.PositiveInfinity;
 
-        var rayPt = ro + u * sc;
-        var segPt = a + v * tc;
-        var sqDist = Vector3.DistanceSquared(rayPt, segPt);
-        if (sqDist > radius * radius)
+        // Exact infinite cylinder intersection clipped to segment [0, abLen].
+        var oa = ro - a;
+        var dPerp = rd - axis * Vector3.Dot(rd, axis);
+        var oPerp = oa - axis * Vector3.Dot(oa, axis);
+        var A = Vector3.Dot(dPerp, dPerp);
+        if (A > 1e-8f)
         {
-            dist = float.PositiveInfinity;
-            hit = Vector3.Zero;
-            return false;
+            var B = Vector3.Dot(oPerp, dPerp);
+            var C = Vector3.Dot(oPerp, oPerp) - radius * radius;
+            var disc = B * B - A * C;
+            if (disc >= 0f)
+            {
+                var sqrtDisc = MathF.Sqrt(disc);
+                var t0 = (-B - sqrtDisc) / A;
+                if (t0 >= 0f)
+                {
+                    var proj = Vector3.Dot((ro + rd * t0) - a, axis);
+                    if (proj >= 0f && proj <= abLen) bestT = MathF.Min(bestT, t0);
+                }
+                var t1 = (-B + sqrtDisc) / A;
+                if (t1 >= 0f && bestT == float.PositiveInfinity)
+                {
+                    var proj = Vector3.Dot((ro + rd * t1) - a, axis);
+                    if (proj >= 0f && proj <= abLen) bestT = MathF.Min(bestT, t1);
+                }
+            }
         }
 
-        var backOffset = MathF.Sqrt(MathF.Max(0f, radius * radius - sqDist));
-        dist = MathF.Max(0f, sc - backOffset);
-        hit = ro + u * dist;
+        // Exact hemisphere endcap spheres at a and b.
+        if (TryIntersectSphere(ro, rd, a, radius, out var ta, out _) && ta < bestT) bestT = ta;
+        if (TryIntersectSphere(ro, rd, b, radius, out var tb, out _) && tb < bestT) bestT = tb;
+
+        if (!float.IsFinite(bestT)) return false;
+        dist = bestT;
+        hit = ro + rd * bestT;
         return true;
     }
 }

@@ -1,4 +1,8 @@
 using System.Numerics;
+using FuFuVrm.MToon;
+using FuFuVrm.Spec;
+using FuFuVrm.SpringBone;
+using FuFuVrm.Textures;
 
 namespace FuFuVrm;
 
@@ -19,7 +23,10 @@ public enum VrmAlphaMode
 public enum VrmColliderShape
 {
     Sphere = 0,
-    Capsule = 1
+    Capsule = 1,
+    Plane = 2,
+    SphereInside = 3,
+    CapsuleInside = 4
 }
 
 public enum VrmAnimationInterpolation
@@ -42,27 +49,63 @@ public sealed record VrmMetadata(
     string Version,
     string Author,
     string License,
-    VrmSpecVersion SpecVersion);
+    VrmSpecVersion SpecVersion)
+{
+    public int ThumbnailImageIndex { get; init; } = -1;
+}
+
+public readonly record struct VrmTextureSampler(
+    int WrapS = 10497,      // GL_REPEAT
+    int WrapT = 10497,      // GL_REPEAT
+    int MinFilter = 9987,   // GL_LINEAR_MIPMAP_LINEAR
+    int MagFilter = 9729);  // GL_LINEAR
 
 public sealed class VrmTextureImage
 {
     public required string Name { get; init; }
     public required string MimeType { get; init; }
     public required byte[] EncodedBytes { get; init; }
+    /// <summary>Source glTF images[] index so multiple textures sharing one image decode/upload once.</summary>
+    public int ImageIndex { get; init; } = -1;
+    public VrmTextureSampler Sampler { get; init; } = new();
 }
 
 public sealed class VrmMaterial
 {
     public required string Name { get; init; }
     public Vector4 BaseColorFactor { get; init; } = Vector4.One;
-    public Vector3 ShadeColorFactor { get; init; } = new(0.62f, 0.70f, 0.84f);
+    public Vector3 ShadeColorFactor { get; init; } = Vector3.One;
     public Vector3 EmissiveFactor { get; init; } = Vector3.Zero;
-    public Vector3 RimColorFactor { get; init; } = new(0.224f, 0.773f, 0.733f);
-    public float RimPower { get; init; } = 3.2f;
-    public float OutlineWidth { get; init; } = 1.0f;
-    public Vector3 OutlineColor { get; init; } = new(0.04f, 0.06f, 0.11f);
+    public float EmissiveStrength { get; init; } = 1f;
+    public Vector3 MatcapFactor { get; init; } = Vector3.Zero;
+    public Vector3 RimColorFactor { get; init; } = Vector3.Zero;
+    public float RimPower { get; init; } = 5.0f;
+    public float ParametricRimLiftFactor { get; init; } = 0f;
+    public float RimLightingMixFactor { get; init; } = 0f;
+    public float ShadingShiftFactor { get; init; } = 0f;
+    public float ShadingShiftTextureScale { get; init; } = 1f;
+    public float ShadingToonyFactor { get; init; } = 0.9f;
+    public float GiEqualizationFactor { get; init; } = 0.9f;
+    public MToonOutlineWidthMode OutlineWidthMode { get; init; } = MToonOutlineWidthMode.None;
+    /// <summary>Spec-accurate outline width factor (metres for worldCoordinates, half-viewport factor for screenCoordinates).</summary>
+    public float OutlineWidth { get; init; } = 0f;
+    public Vector3 OutlineColor { get; init; } = Vector3.Zero;
+    public float OutlineLightingMixFactor { get; init; } = 0f;
     public int BaseColorTextureIndex { get; init; } = -1;
     public int ShadeTextureIndex { get; init; } = -1;
+    public int NormalTextureIndex { get; init; } = -1;
+    public float NormalScale { get; init; } = 1f;
+    public int EmissiveTextureIndex { get; init; } = -1;
+    public int MatcapTextureIndex { get; init; } = -1;
+    public int RimMultiplyTextureIndex { get; init; } = -1;
+    public int ShadingShiftTextureIndex { get; init; } = -1;
+    public int OutlineWidthMultiplyTextureIndex { get; init; } = -1;
+    public int UvAnimationMaskTextureIndex { get; init; } = -1;
+    public float UvAnimationScrollXSpeed { get; init; } = 0f;
+    public float UvAnimationScrollYSpeed { get; init; } = 0f;
+    public float UvAnimationRotationSpeed { get; init; } = 0f;
+    public TextureTransformData BaseTextureTransform { get; init; } = TextureTransformData.Identity;
+    public TextureTransformData ShadeTextureTransform { get; init; } = TextureTransformData.Identity;
     public VrmAlphaMode AlphaMode { get; init; } = VrmAlphaMode.Opaque;
     public float AlphaCutoff { get; init; } = 0.5f;
     /// <summary>MToon transparent surfaces may still occlude later fragments. Does not imply a cutout.</summary>
@@ -70,7 +113,14 @@ public sealed class VrmMaterial
     /// <summary>Explicit transparent draw queue, or -1 for the mode's default.</summary>
     public int RenderQueue { get; init; } = -1;
     public bool DoubleSided { get; init; }
+    /// <summary>Cull mode: 0 = Off, 1 = Front, 2 = Back (derived from DoubleSided when absent).</summary>
+    public int CullMode { get; init; } = 2;
     public bool IsUnlit { get; init; }
+    public bool IsMToon { get; init; }
+    public float ReceiveShadowRate { get; init; } = 1f;
+    public float ShadingGradeRate { get; init; } = 1f;
+    public float LightColorAttenuation { get; init; } = 0f;
+    public float IndirectLightIntensity { get; init; } = 0f;
 }
 
 public sealed class VrmMorphTarget
@@ -78,6 +128,7 @@ public sealed class VrmMorphTarget
     public string Name { get; init; } = string.Empty;
     public Vector3[] PositionDeltas { get; init; } = [];
     public Vector3[]? NormalDeltas { get; init; }
+    public Vector3[]? TangentDeltas { get; init; }
 }
 
 public sealed class VrmPrimitive
@@ -85,10 +136,14 @@ public sealed class VrmPrimitive
     public required Vector3[] Positions { get; init; }
     public required Vector3[] Normals { get; init; }
     public required Vector2[] TexCoords { get; init; }
+    public Vector2[]? TexCoords1 { get; init; }
+    public Vector4[]? Tangents { get; init; }
     public Vector4[]? Colors { get; init; }
     public required ushort[] JointIndices { get; init; } // 4 per vertex
     public required Vector4[] JointWeights { get; init; }
     public required uint[] Indices { get; init; }
+    /// <summary>glTF primitive topology mode (default 4 = TRIANGLES).</summary>
+    public int TopologyMode { get; init; } = 4;
     public int MaterialIndex { get; init; } = -1;
     public IReadOnlyList<VrmMorphTarget> MorphTargets { get; init; } = [];
 }
@@ -187,7 +242,15 @@ public sealed record VrmCollider(
     Vector3 Tail,
     float Radius);
 
-public sealed record VrmSpringJoint(float Stiffness, float GravityPower, Vector3 GravityDirection, float DragForce, float HitRadius);
+public sealed record VrmSpringJoint(
+    float Stiffness,
+    float GravityPower,
+    Vector3 GravityDirection,
+    float DragForce,
+    float HitRadius)
+{
+    public AngleLimitSettings AngleLimit { get; init; }
+}
 
 public sealed class VrmSpringBoneChain
 {
@@ -215,6 +278,8 @@ public sealed record VrmLookAtSpec(
     /// <summary>Explicit file range maps. Absent on procedural avatars retaining the host head-follow policy.</summary>
     public Vector4? InputMaxDegrees { get; init; }
     public bool ExpressionMode { get; init; }
+    /// <summary>Offset from the head bone in local rig metres (VRM 1.0 lookAt.offsetFromHeadBone / 0.x firstPersonBoneOffset).</summary>
+    public Vector3 OffsetFromHeadBone { get; init; } = Vector3.Zero;
 }
 
 /// <summary>
@@ -286,6 +351,9 @@ public sealed class VrmDocument
     public VrmLookAtSpec LookAt { get; init; } = new();
     public IReadOnlyList<VrmAnimationClip> Animations { get; init; } = [];
     public IReadOnlyList<VrmNodeConstraint> NodeConstraints { get; init; } = [];
+    public IReadOnlyList<VrmMeshAnnotation> FirstPersonMeshAnnotations { get; init; } = [];
+    public int FirstPersonBoneIndex { get; init; } = -1;
+    public Vector3 FirstPersonBoneOffset { get; init; } = Vector3.Zero;
     public IReadOnlyList<VrmDiagnostic> Diagnostics { get; init; } = [];
     /// <summary>VRMA <c>lookAt.node</c> source index, or -1 when not declared.</summary>
     public int VrmaLookAtNodeIndex { get; init; } = -1;

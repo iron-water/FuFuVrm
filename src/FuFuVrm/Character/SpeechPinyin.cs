@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace FuFuVrm;
@@ -35,7 +36,8 @@ public static class SpeechPinyin
         ["yi"] = "i", ["ya"] = "ia", ["ye"] = "ie", ["yao"] = "iao", ["you"] = "iou",
         ["yan"] = "ian", ["yin"] = "in", ["yang"] = "iang", ["ying"] = "ing", ["yong"] = "iong",
         ["yo"] = "io",
-        ["yu"] = "ü", ["yue"] = "üe", ["yuan"] = "üan", ["yun"] = "ün",
+        ["yu"] = "ü", ["yü"] = "ü", ["yue"] = "üe", ["yüe"] = "üe",
+        ["yuan"] = "üan", ["yüan"] = "üan", ["yun"] = "ün", ["yün"] = "ün",
         ["wu"] = "u", ["wa"] = "ua", ["wo"] = "uo", ["wai"] = "uai", ["wei"] = "uei",
         ["wan"] = "uan", ["wen"] = "uen", ["wang"] = "uang", ["weng"] = "ueng"
     };
@@ -133,13 +135,23 @@ public static class SpeechPinyin
     private static string Normalize(string? input)
     {
         if (string.IsNullOrWhiteSpace(input)) return string.Empty;
-        var trimmed = input.Trim().ToLowerInvariant().Replace("u:", "ü").Replace('v', 'ü');
-        var builder = new StringBuilder(trimmed.Length);
-        foreach (var raw in trimmed)
+        // Fold NFD combining tone marks (e.g. "a" + U+0304) to precomposed NFC first,
+        // while preserving diaeresis on 'ü' (u + U+0308).
+        var decomposed = input.Trim().ToLowerInvariant().Replace("u:", "ü").Replace('v', 'ü')
+            .Normalize(NormalizationForm.FormD);
+        var builder = new StringBuilder(decomposed.Length);
+        for (var i = 0; i < decomposed.Length; i++)
         {
-            if (raw is >= '0' and <= '5') continue; // tone digits
-            if (char.IsWhiteSpace(raw)) continue;
-            builder.Append(FoldToneMark(raw));
+            var ch = decomposed[i];
+            if (ch is >= '0' and <= '5') continue; // tone digits
+            if (char.IsWhiteSpace(ch)) continue;
+            if (ch == '\u0308')
+            {
+                if (builder.Length > 0 && builder[^1] == 'u') builder[^1] = 'ü';
+                continue;
+            }
+            if (CharUnicodeInfo.GetUnicodeCategory(ch) == UnicodeCategory.NonSpacingMark) continue;
+            builder.Append(FoldToneMark(ch));
         }
         return builder.ToString();
     }

@@ -346,7 +346,7 @@ public sealed class VrmCharacterView : Panel
     public CharacterController Controller { get; private set; }
     public AvatarRuntime Runtime => Controller.Runtime;
     public StageCamera Camera { get; } = new();
-    public ToonShaderStyle ShaderStyle { get; set; } = ToonShaderStyle.CreatePopArtAnime();
+    public ToonShaderStyle ShaderStyle { get; set; } = ToonShaderStyle.CreateMToon();
 
     /// <summary>The single fixed-step simulation clock driver owned by this view (read-only usage).</summary>
     public ViewSimulationDriver SimulationDriver => _simulation;
@@ -953,7 +953,7 @@ public sealed class VrmCharacterView : Panel
 
         var minInterval = 1.0 / Math.Max(1, _targetFps);
         var now = _wallClock.Elapsed.TotalSeconds;
-        if (_targetFps < 60 && (now - _lastRenderTimestamp) < minInterval * 0.92)
+        if (_targetFps > 0 && _targetFps < 240 && (now - _lastRenderTimestamp) < minInterval * 0.92)
             return true;
 
         _lastRenderTimestamp = now;
@@ -1267,12 +1267,14 @@ public sealed class VrmCharacterView : Panel
     private sealed class GlViewport(VrmCharacterView owner) : OpenGlControlBase
     {
         private GlAvatarRenderer? _renderer;
+        private int _consecutiveRenderErrors;
 
         protected override void OnOpenGlInit(GlInterface gl)
         {
             base.OnOpenGlInit(gl);
             _renderer?.Dispose();
             _renderer = null;
+            _consecutiveRenderErrors = 0;
 
             try
             {
@@ -1308,33 +1310,45 @@ public sealed class VrmCharacterView : Panel
                 return;
             }
 
+            var hidden = owner.PauseWhenHidden && !owner.IsEffectivelyVisible;
             var capturePending = owner.IsCapturePending;
             if (!owner.ShouldSkipFrame() || capturePending)
             {
                 owner.AdvanceSimulationForFrame();
 
                 var scaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
-                var pixelW = Math.Max(1, (int)(Bounds.Width * scaling));
-                var pixelH = Math.Max(1, (int)(Bounds.Height * scaling));
-
-                try
+                var pixelW = (int)Math.Round(Bounds.Width * scaling);
+                var pixelH = (int)Math.Round(Bounds.Height * scaling);
+                if (pixelW <= 0 || pixelH <= 0)
                 {
-                    _renderer.Render(owner.Runtime, owner.Camera, owner.ShaderStyle, pixelW, pixelH);
+                    if (capturePending)
+                        owner.FailPendingCapture("invalid-viewport", "Viewport has zero size.");
                 }
-                catch (Exception ex)
+                else
                 {
-                    owner.ReportGlState(false, $"OpenGL render error: {ex.Message}", gl, null);
-                    owner.FailPendingCapture("render-failed", $"OpenGL render error: {ex.Message}");
-                    return;
+                    try
+                    {
+                        _renderer.Render(owner.Runtime, owner.Camera, owner.ShaderStyle, pixelW, pixelH);
+                        _consecutiveRenderErrors = 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        _consecutiveRenderErrors++;
+                        owner.FailPendingCapture("render-failed", $"OpenGL render error: {ex.Message}");
+                        if (_consecutiveRenderErrors >= 3)
+                            owner.ReportGlState(false, $"OpenGL render error (3x consecutive): {ex.Message}", gl, null);
+                        return;
+                    }
+
+                    owner.ReportMaterialDiagnostics(_renderer.LastMaterialReport);
+
+                    if (capturePending)
+                        owner.ServePendingCapture(gl, fb, pixelW, pixelH);
                 }
-
-                owner.ReportMaterialDiagnostics(_renderer.LastMaterialReport);
-
-                if (capturePending)
-                    owner.ServePendingCapture(gl, fb, pixelW, pixelH);
             }
 
-            if (!owner.IsPaused && (owner.AutoSimulationStepping || capturePending))
+            // Stop requesting frames while paused or hidden to eliminate idle GPU/CPU spin.
+            if (!hidden && !owner.IsPaused && (owner.AutoSimulationStepping || owner.IsCapturePending))
                 RequestNextFrameRendering();
         }
     }

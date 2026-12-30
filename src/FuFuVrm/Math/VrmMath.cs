@@ -11,10 +11,74 @@ public static class VrmMath
 {
     public const float DegToRad = MathF.PI / 180f;
     public const float RadToDeg = 180f / MathF.PI;
+    public const float SingularityEpsilon = 1e-8f;
+    private const float NormalizeLengthSquaredEpsilon = 1e-12f;
 
     // Reject values whose squared length overflows too: IK and normalization use dot products.
     public static bool IsFinite(Vector3 value) => float.IsFinite(value.LengthSquared());
     public static bool IsRotation(Quaternion value) => value.LengthSquared() is > 1e-12f and < float.PositiveInfinity;
+    public static float MaxAbsComponent(Vector3 value) =>
+        MathF.Max(MathF.Abs(value.X), MathF.Max(MathF.Abs(value.Y), MathF.Abs(value.Z)));
+    public static Vector3 Rotate(Quaternion rotation, Vector3 value) => Vector3.Transform(value, rotation);
+
+    /// <summary>Normalizes a vector, returning <see cref="Vector3.Zero"/> when degenerate or non-finite.</summary>
+    public static Vector3 NormalizeSafe(Vector3 value) => SafeNormalize(value, Vector3.Zero);
+    public static Vector3 NormalizeSafe(Vector3 value, Vector3 fallback) => SafeNormalize(value, fallback);
+    public static Quaternion NormalizeSafe(Quaternion value, Quaternion? fallback = null)
+    {
+        var lenSq = value.LengthSquared();
+        if (lenSq <= NormalizeLengthSquaredEpsilon || !float.IsFinite(lenSq))
+            return fallback ?? Quaternion.Identity;
+        return Quaternion.Normalize(value);
+    }
+
+    /// <summary>Slerp allowing extrapolation when t is outside [0, 1].</summary>
+    public static Quaternion SlerpUnclamped(Quaternion a, Quaternion b, float t)
+    {
+        var dot = Quaternion.Dot(a, b);
+        if (dot < 0f)
+        {
+            b = new Quaternion(-b.X, -b.Y, -b.Z, -b.W);
+            dot = -dot;
+        }
+
+        if (dot > 0.9995f)
+        {
+            var lerped = new Quaternion(
+                a.X + (b.X - a.X) * t,
+                a.Y + (b.Y - a.Y) * t,
+                a.Z + (b.Z - a.Z) * t,
+                a.W + (b.W - a.W) * t);
+            return NormalizeSafe(lerped, a);
+        }
+
+        var theta = MathF.Acos(Math.Clamp(dot, -1f, 1f));
+        var sinTheta = MathF.Sin(theta);
+        var scaleA = MathF.Sin((1f - t) * theta) / sinTheta;
+        var scaleB = MathF.Sin(t * theta) / sinTheta;
+        return NormalizeSafe(new Quaternion(
+            scaleA * a.X + scaleB * b.X,
+            scaleA * a.Y + scaleB * b.Y,
+            scaleA * a.Z + scaleB * b.Z,
+            scaleA * a.W + scaleB * b.W), a);
+    }
+
+    /// <summary>
+    /// Quaternion rotating +Y onto <paramref name="boneAxis"/> for spring-bone angle-limit space.
+    /// Matches UniVRM FastSpringBone GetAxisRotation (including the -Y antiparallel case).
+    /// </summary>
+    public static Quaternion GetAxisRotation(Vector3 boneAxis)
+    {
+        if (boneAxis.Y <= -1f + SingularityEpsilon)
+            return new Quaternion(1f, 0f, 0f, 0f);
+        return NormalizeSafe(new Quaternion(boneAxis.Z, 0f, -boneAxis.X, boneAxis.Y + 1f), Quaternion.Identity);
+    }
+
+    /// <summary>Extracts non-negative column-length approximation of lossy scale from a world TRS matrix.</summary>
+    public static Vector3 ExtractLossyScale(in Matrix4x4 m) => new(
+        new Vector3(m.M11, m.M12, m.M13).Length(),
+        new Vector3(m.M21, m.M22, m.M23).Length(),
+        new Vector3(m.M31, m.M32, m.M33).Length());
 
     public static Matrix4x4 ComposeTrs(Vector3 translation, Quaternion rotation, Vector3 scale)
     {
@@ -121,9 +185,21 @@ public static class VrmMath
 
     public static Quaternion ExtractRotation(in Matrix4x4 m)
     {
-        if (Matrix4x4.Decompose(m, out _, out var rot, out _))
-            return SafeNormalize(rot);
-        return Quaternion.Identity;
+        if (Matrix4x4.Decompose(m, out _, out var rot, out _) && IsRotation(rot))
+            return Quaternion.Normalize(rot);
+
+        // Fallback for sheared or degenerate-scale matrices: orthonormalize the row-vector basis.
+        var ex = SafeNormalize(new Vector3(m.M11, m.M12, m.M13), Vector3.UnitX);
+        var eyRaw = new Vector3(m.M21, m.M22, m.M23);
+        var ey = SafeNormalize(eyRaw - ex * Vector3.Dot(ex, eyRaw), Vector3.UnitY);
+        var ez = SafeNormalize(Vector3.Cross(ex, ey), Vector3.UnitZ);
+        ey = SafeNormalize(Vector3.Cross(ez, ex), Vector3.UnitY);
+        var ortho = new Matrix4x4(
+            ex.X, ex.Y, ex.Z, 0f,
+            ey.X, ey.Y, ey.Z, 0f,
+            ez.X, ez.Y, ez.Z, 0f,
+            0f, 0f, 0f, 1f);
+        return SafeNormalize(Quaternion.CreateFromRotationMatrix(ortho));
     }
 
     public static float ExpDampFactor(float sharpness, float deltaSeconds)

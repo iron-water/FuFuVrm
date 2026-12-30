@@ -582,48 +582,48 @@ internal static class FormatAcceptanceTests
         const string json = """
             {
               "asset":{"version":"2.0"},
-              "nodes":[{"name":"Root"},{"name":"Target"},{"name":"Source"}],
-              "extensionsUsed":["VRMC_node_constraint"],
-              "extensions":{"VRMC_node_constraint":{
-                "specVersion":"1.0",
-                "constraints":[
-                  {"constraint":{"rotation":{"source":2,"destination":1,"weight":0.5}}},
-                  {"constraint":{"roll":{"source":2,"destination":1,"rollAxis":"Z","weight":1.0}}},
-                  {"constraint":{"aim":{"source":2,"destination":1,"aimAxis":"PositiveX","weight":0.75}}}
-                ]
-              }}
+              "nodes":[
+                {"name":"Root"},
+                {"name":"TargetRot","extensions":{"VRMC_node_constraint":{"specVersion":"1.0","constraint":{"rotation":{"source":4,"weight":0.5}}}}},
+                {"name":"TargetRoll","extensions":{"VRMC_node_constraint":{"specVersion":"1.0","constraint":{"roll":{"source":4,"rollAxis":"Z","weight":1.0}}}}},
+                {"name":"TargetAim","extensions":{"VRMC_node_constraint":{"specVersion":"1.0","constraint":{"aim":{"source":4,"aimAxis":"PositiveX","weight":0.75}}}}},
+                {"name":"Source"}
+              ],
+              "extensionsUsed":["VRMC_node_constraint"]
             }
             """;
         var parsed = VrmLoader.LoadFromBytes(GlbContainer.Write(json, []));
         Check(parsed.NodeConstraints.Count == 3, $"Expected 3 node constraints, got {parsed.NodeConstraints.Count}");
         Check(parsed.NodeConstraints[0].Kind == VrmNodeConstraintKind.Rotation &&
-              parsed.NodeConstraints[0].SourceNodeIndex == 2 &&
+              parsed.NodeConstraints[0].SourceNodeIndex == 4 &&
               parsed.NodeConstraints[0].TargetNodeIndex == 1 &&
               MathF.Abs(parsed.NodeConstraints[0].Weight - 0.5f) < Eps, "rotation constraint parse");
         Check(parsed.NodeConstraints[1].Kind == VrmNodeConstraintKind.Roll &&
+              parsed.NodeConstraints[1].TargetNodeIndex == 2 &&
               parsed.NodeConstraints[1].RollAxis == VrmRollAxis.Z, "roll constraint parse");
         Check(parsed.NodeConstraints[2].Kind == VrmNodeConstraintKind.Aim &&
+              parsed.NodeConstraints[2].TargetNodeIndex == 3 &&
               parsed.NodeConstraints[2].AimAxis == VrmAimAxis.PositiveX &&
               MathF.Abs(parsed.NodeConstraints[2].Weight - 0.75f) < Eps, "aim constraint parse");
 
         const string invalidJson = """
             {
               "asset":{"version":"2.0"},
-              "nodes":[{"name":"Root"},{"name":"Target"},{"name":"Source"}],
+              "nodes":[
+                {"name":"Root"},
+                {"name":"TargetBadSrc","extensions":{"VRMC_node_constraint":{"specVersion":"1.0","constraint":{"rotation":{"source":99,"weight":1.0}}}}},
+                {"name":"TargetMultiKind","extensions":{"VRMC_node_constraint":{"specVersion":"1.0","constraint":{"rotation":{"source":3},"roll":{"source":3}}}}},
+                {"name":"Source"}
+              ],
               "extensionsUsed":["VRMC_node_constraint"],
-              "extensions":{"VRMC_node_constraint":{
-                "specVersion":"1.0",
-                "constraints":[
-                  {"constraint":{"rotation":{"source":99,"destination":1,"weight":1.0}}},
-                  {"constraint":{"rotation":{"source":2,"destination":1},"roll":{"source":2,"destination":1}}}
-                ]
-              }}
+              "extensions":{"VRMC_node_constraint":{"specVersion":"1.0","constraints":[]}}
             }
             """;
         var invalid = VrmLoader.LoadFromBytes(GlbContainer.Write(invalidJson, []));
         Check(invalid.NodeConstraints.Count == 0, "Invalid constraints must be skipped.");
         Check(HasCode(invalid.Diagnostics, "node_constraint_node_out_of_range"), "Out-of-range constraint diagnostic.");
         Check(HasCode(invalid.Diagnostics, "node_constraint_invalid_kind"), "Multiple-kind constraint diagnostic.");
+        Check(HasCode(invalid.Diagnostics, "node_constraint_nonstandard_root_extension"), "Non-standard root-level constraint warning.");
 
         // Rotation constraint (full weight) follows rest-relative source delta.
         var yaw30 = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 30f * VrmMath.DegToRad);

@@ -75,34 +75,38 @@ public static class NodeConstraintSolver
         pose.EvaluateWorldMatricesCore();
     }
 
-    /// <summary>Assumes the pose world matrices are up to date; refreshes them after each entry.</summary>
+    /// <summary>Assumes the pose world matrices are up to date; applies in topological dependency order.</summary>
     internal static void ApplyConstraints(AvatarPose pose)
     {
         var constraints = pose.Document.NodeConstraints;
-        for (var i = 0; i < constraints.Count; i++)
+        if (constraints.Count == 0) return;
+        var order = pose.GetConstraintOrder();
+        for (var i = 0; i < order.Length; i++)
         {
-            ApplyCore(pose, constraints[i]);
-            pose.EvaluateWorldMatricesCore();
+            var idx = order[i];
+            if (ApplyCore(pose, constraints[idx]))
+                pose.EvaluateWorldMatricesCore();
         }
     }
 
-    internal static void ApplyCore(AvatarPose pose, VrmNodeConstraint constraint)
+    internal static bool ApplyCore(AvatarPose pose, VrmNodeConstraint constraint)
     {
         var document = pose.Document;
         var nodes = document.Nodes;
         var source = constraint.SourceNodeIndex;
         var target = constraint.TargetNodeIndex;
         if (source < 0 || source >= nodes.Count || target < 0 || target >= nodes.Count || source == target)
-            return;
+            return false;
 
         var weight = constraint.Weight;
-        if (!float.IsFinite(weight)) return;
+        if (!float.IsFinite(weight)) return false;
         weight = Math.Clamp(weight, 0f, 1f);
-        if (weight <= 1e-5f) return;
+        if (weight <= 1e-5f) return false;
 
         var sourceRest = VrmMath.SafeNormalize(nodes[source].LocalRotation);
         var targetRest = VrmMath.SafeNormalize(nodes[target].LocalRotation);
         var sourceLocal = VrmMath.SafeNormalize(pose.LocalRotations[source]);
+        var prev = pose.LocalRotations[target];
 
         switch (constraint.Kind)
         {
@@ -115,7 +119,11 @@ public static class NodeConstraintSolver
             case VrmNodeConstraintKind.Aim:
                 ApplyAim(pose, source, target, targetRest, constraint.AimAxis, weight);
                 break;
+            default:
+                return false;
         }
+
+        return MathF.Abs(Quaternion.Dot(prev, pose.LocalRotations[target])) < 0.9999999f;
     }
 
     private static void ApplyRotation(
@@ -186,7 +194,10 @@ public static class NodeConstraintSolver
         var targetPosition = pose.GetNodeWorldPosition(target);
         var toSource = sourcePosition - targetPosition;
         if (toSource.LengthSquared() < 1e-12f)
+        {
+            pose.LocalRotations[target] = targetRest;
             return;
+        }
 
         var direction = VrmMath.SafeNormalize(toSource, currentAxisWorld);
         var rotation = VrmMath.FromToRotation(currentAxisWorld, direction);

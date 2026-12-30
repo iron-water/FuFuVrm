@@ -16,7 +16,14 @@ public enum MaterialTextureIssue
 public enum MaterialTextureRole
 {
     BaseColor = 0,
-    Shade = 1
+    Shade = 1,
+    Normal = 2,
+    Emissive = 3,
+    Matcap = 4,
+    Rim = 5,
+    ShadingShift = 6,
+    OutlineWidth = 7,
+    UvAnimationMask = 8
 }
 
 /// <summary>Per-texture payload probe result shared by <see cref="MaterialDiagnostics"/> and the GL uploader.</summary>
@@ -129,6 +136,13 @@ public static class MaterialDiagnostics
             var material = document.Materials[i];
             InspectSlot(issues, i, material, MaterialTextureRole.BaseColor, material.BaseColorTextureIndex, textureProbes);
             InspectSlot(issues, i, material, MaterialTextureRole.Shade, material.ShadeTextureIndex, textureProbes);
+            InspectSlot(issues, i, material, MaterialTextureRole.Normal, material.NormalTextureIndex, textureProbes);
+            InspectSlot(issues, i, material, MaterialTextureRole.Emissive, material.EmissiveTextureIndex, textureProbes);
+            InspectSlot(issues, i, material, MaterialTextureRole.Matcap, material.MatcapTextureIndex, textureProbes);
+            InspectSlot(issues, i, material, MaterialTextureRole.Rim, material.RimMultiplyTextureIndex, textureProbes);
+            InspectSlot(issues, i, material, MaterialTextureRole.ShadingShift, material.ShadingShiftTextureIndex, textureProbes);
+            InspectSlot(issues, i, material, MaterialTextureRole.OutlineWidth, material.OutlineWidthMultiplyTextureIndex, textureProbes);
+            InspectSlot(issues, i, material, MaterialTextureRole.UvAnimationMask, material.UvAnimationMaskTextureIndex, textureProbes);
         }
         return new MaterialDiagnosticsReport(document.Materials.Count, document.Textures.Count, issues);
     }

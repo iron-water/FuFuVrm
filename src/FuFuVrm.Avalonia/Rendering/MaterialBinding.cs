@@ -47,6 +47,10 @@ public static class MaterialPlan
     /// <summary>Texture unit of the MToon <c>shadeMultiplyTexture</c> (<see cref="VrmMaterial.ShadeTextureIndex"/>).</summary>
     public const int ShadeTextureUnit = 1;
 
+    public const int MatcapTextureUnit = 2;
+    public const int NormalTextureUnit = 3;
+    public const int EmissiveTextureUnit = 4;
+
     public static MaterialPass ResolvePass(VrmAlphaMode alphaMode) =>
         alphaMode == VrmAlphaMode.Blend ? MaterialPass.Blend : MaterialPass.Opaque;
 

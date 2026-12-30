@@ -1,10 +1,13 @@
 using System.Numerics;
+using FuFuVrm.SpringBone;
 
 namespace FuFuVrm;
 
 /// <summary>
-/// Verlet SpringBone solver supporting VRM 0.x and VRM 1.0 spring chains, sphere/capsule colliders,
-/// stiffness, gravity, drag, and dynamic wind forces.
+/// VRM 1.0 / FastSpringBone-aligned Verlet SpringBone solver supporting VRM 0.x and VRM 1.0 chains,
+/// all five collider shapes (Sphere, Capsule, Plane, SphereInside, CapsuleInside), all three angle
+/// limits (Cone, Hinge, Spherical), center-node inertia isolation, runtime lossyScale handling,
+/// writeback toggle, NaN isolation, and explicit reset on teleports.
 /// </summary>
 public sealed class SpringBoneSolver
 {
@@ -13,6 +16,7 @@ public sealed class SpringBoneSolver
     private sealed class LinkState
     {
         public int NodeIndex;
+        public int TailNodeIndex;
         public required VrmSpringJoint Settings;
         public Vector3 RestLocalBoneAxis;
         public Quaternion RestLocalRotation;
@@ -36,6 +40,12 @@ public sealed class SpringBoneSolver
 
     public int ChainCount => _chains.Count;
 
+    /// <summary>When true, physics state still advances without writing rotated transforms back to the pose.</summary>
+    public bool StopWriteback { get; set; }
+
+    /// <summary>Scales spring forces and lengths with live world lossyScale (matches UniVRM SupportsScalingAtRuntime).</summary>
+    public bool SupportsScalingAtRuntime { get; set; } = true;
+
     public void Initialize(AvatarPose pose)
     {
         _chains.Clear();
@@ -56,20 +66,35 @@ public sealed class SpringBoneSolver
                 var headWorld = pose.GetNodeWorldPosition(headNode);
                 var tailWorld = pose.GetNodeWorldPosition(tailNode);
                 var length = Vector3.Distance(headWorld, tailWorld);
-                if (length < 1e-4f) length = 0.05f;
+                if (!float.IsFinite(length) || length < 1e-4f) length = 0.05f;
 
-                var localAxis = nodes[tailNode].ParentIndex == headNode
-                    ? VrmMath.SafeNormalize(nodes[tailNode].LocalTranslation, -Vector3.UnitY)
-                    : -Vector3.UnitY;
+                var headScale = SupportsScalingAtRuntime
+                    ? MathF.Max(0.0001f, VrmMath.MaxAbsComponent(VrmMath.ExtractLossyScale(pose.WorldMatrices[headNode])))
+                    : MathF.Max(0.0001f, pose.RootScale);
+
+                Vector3 localAxis;
+                if (nodes[tailNode].ParentIndex == headNode)
+                {
+                    var tailScale = nodes[tailNode].LocalScale;
+                    localAxis = VrmMath.SafeNormalize(nodes[tailNode].LocalTranslation * tailScale, -Vector3.UnitY);
+                }
+                else
+                {
+                    var headWorldRot = VrmMath.ExtractRotation(pose.WorldMatrices[headNode]);
+                    localAxis = VrmMath.SafeNormalize(
+                        Vector3.Transform(tailWorld - headWorld, Quaternion.Inverse(headWorldRot)),
+                        -Vector3.UnitY);
+                }
 
                 links.Add(new LinkState
                 {
                     NodeIndex = headNode,
+                    TailNodeIndex = tailNode,
                     Settings = i < chain.Joints.Length ? chain.Joints[i] :
                         new(chain.Stiffness, chain.GravityPower, chain.GravityDirection, chain.DragForce, chain.HitRadius),
                     RestLocalBoneAxis = localAxis,
                     RestLocalRotation = nodes[headNode].LocalRotation,
-                    BoneLength = length / MathF.Max(0.0001f, pose.RootScale),
+                    BoneLength = length / headScale,
                     CurrentTail = tailWorld,
                     PrevTail = tailWorld
                 });
@@ -78,9 +103,32 @@ public sealed class SpringBoneSolver
             if (links.Count > 0)
                 _chains.Add(new ChainState
                 {
-                    Spec = chain, Links = links.ToArray(),
+                    Spec = chain,
+                    Links = links.ToArray(),
                     LastCenter = (uint)chain.CenterNodeIndex < nodes.Count ? pose.WorldMatrices[chain.CenterNodeIndex] : Matrix4x4.Identity
                 });
+        }
+    }
+
+    /// <summary>Snaps all tails back to the current pose with zero velocity (use after teleporting the character).</summary>
+    public void Reset(AvatarPose pose)
+    {
+        ArgumentNullException.ThrowIfNull(pose);
+        pose.EvaluateWorldMatrices();
+        var nodes = pose.Document.Nodes;
+        foreach (var chain in _chains)
+        {
+            chain.LastCenter = (uint)chain.Spec.CenterNodeIndex < nodes.Count
+                ? pose.WorldMatrices[chain.Spec.CenterNodeIndex]
+                : Matrix4x4.Identity;
+            foreach (var link in chain.Links)
+            {
+                var tailPos = pose.GetNodeWorldPosition(link.TailNodeIndex);
+                if (!VrmMath.IsFinite(tailPos))
+                    tailPos = pose.GetNodeWorldPosition(link.NodeIndex) + link.RestLocalBoneAxis * link.BoneLength;
+                link.CurrentTail = tailPos;
+                link.PrevTail = tailPos;
+            }
         }
     }
 
@@ -90,7 +138,7 @@ public sealed class SpringBoneSolver
         if (!VrmMath.IsFinite(externalWind)) externalWind = Vector3.Zero;
 
         // Clamp step duration to keep Verlet integration unconditionally stable across frame stalls.
-        var dt = Math.Clamp(deltaSeconds, 1f / 240f, 1f / 20f);
+        var dt = Math.Clamp(deltaSeconds, 1f / 240f, 1f / 15f);
         var nodes = pose.Document.Nodes;
         var colliders = pose.Document.Colliders;
 
@@ -102,105 +150,159 @@ public sealed class SpringBoneSolver
             if (centered)
             {
                 var center = pose.WorldMatrices[spec.CenterNodeIndex];
-                if (Matrix4x4.Invert(chain.LastCenter, out var inv)) delta = inv * center;
-                chain.LastCenter = center;
+                if (Matrix4x4.Invert(chain.LastCenter, out var inv))
+                {
+                    delta = inv * center;
+                    chain.LastCenter = center;
+                }
             }
 
             foreach (var link in chain.Links)
             {
                 if (centered)
                 {
-                    // Carry both samples in the center's frame, so translating a centered chain adds no velocity.
-                    link.CurrentTail = Vector3.Transform(link.CurrentTail, delta);
-                    link.PrevTail = Vector3.Transform(link.PrevTail, delta);
+                    // Carry both samples in the center's frame so translating a centered chain adds no velocity.
+                    var ct = Vector3.Transform(link.CurrentTail, delta);
+                    var pt = Vector3.Transform(link.PrevTail, delta);
+                    if (VrmMath.IsFinite(ct) && VrmMath.IsFinite(pt))
+                    {
+                        link.CurrentTail = ct;
+                        link.PrevTail = pt;
+                    }
                 }
+
                 var joint = link.Settings;
-                var drag = Math.Clamp(joint.DragForce, 0f, 1f);
-                var stiffness = MathF.Max(joint.Stiffness, 0f);
-                var gravityAccel = joint.GravityDirection * (joint.GravityPower * 9.8f) + externalWind;
-                var length = link.BoneLength * pose.RootScale;
+                var drag = Math.Clamp(float.IsFinite(joint.DragForce) ? joint.DragForce : 0.4f, 0f, 1f);
+                var stiffness = MathF.Max(float.IsFinite(joint.Stiffness) ? joint.Stiffness : 0f, 0f);
+                var gravityPower = float.IsFinite(joint.GravityPower) ? joint.GravityPower : 0f;
+                var gravityDir = VrmMath.IsFinite(joint.GravityDirection) ? joint.GravityDirection : -Vector3.UnitY;
+                var hitRadius = MathF.Max(float.IsFinite(joint.HitRadius) ? joint.HitRadius : 0f, 0f);
+
                 var parentIdx = nodes[link.NodeIndex].ParentIndex;
                 var parentWorld = parentIdx >= 0 ? pose.WorldMatrices[parentIdx] : pose.RootTransform;
                 var headWorld = VrmMath.ExtractTranslation(pose.WorldMatrices[link.NodeIndex]);
                 var parentWorldRot = VrmMath.ExtractRotation(parentWorld);
+                var scale = SupportsScalingAtRuntime
+                    ? MathF.Max(0.0001f, VrmMath.MaxAbsComponent(VrmMath.ExtractLossyScale(pose.WorldMatrices[link.NodeIndex])))
+                    : MathF.Max(0.0001f, pose.RootScale);
+                var length = link.BoneLength * scale;
 
-                var restWorldRot = VrmMath.SafeNormalize(parentWorldRot * link.RestLocalRotation);
+                if (!VrmMath.IsFinite(headWorld)) continue;
+                var authoredWorldRot = VrmMath.SafeNormalize(parentWorldRot * link.RestLocalRotation);
                 var restWorldDir = VrmMath.SafeNormalize(
-                    Vector3.Transform(link.RestLocalBoneAxis, restWorldRot),
+                    Vector3.Transform(link.RestLocalBoneAxis, authoredWorldRot),
                     -Vector3.UnitY);
 
-                // Verlet integration: inertia + stiffness pull toward rest pose + gravity/wind.
-                var inertia = (link.CurrentTail - link.PrevTail) * (1f - drag);
-                var stiffnessDisp = restWorldDir * (stiffness * dt * length * 2.5f);
-                var forceDisp = gravityAccel * (dt * dt);
+                // Self-heal poisoned tail samples rather than propagating NaN permanently.
+                if (!VrmMath.IsFinite(link.CurrentTail) || !VrmMath.IsFinite(link.PrevTail))
+                {
+                    var resetTail = headWorld + restWorldDir * length;
+                    link.CurrentTail = resetTail;
+                    link.PrevTail = resetTail;
+                }
 
+                // VRM 1.0 / FastSpringBone Verlet step:
+                // next = current + (current - prev) * (1 - drag)
+                //        + authoredAxisWorld * (stiffness * dt * scale)
+                //        + (gravityDir * gravityPower + externalForce) * dt * scale
+                var inertia = (link.CurrentTail - link.PrevTail) * (1f - drag);
+                var stiffnessDisp = restWorldDir * (stiffness * dt * scale);
+                var forceDisp = (gravityDir * gravityPower + externalWind) * (dt * scale);
                 var nextTail = link.CurrentTail + inertia + stiffnessDisp + forceDisp;
 
-                // Enforce rigid bone length constraint.
+                // Enforce rigid bone length + optional angle limit.
+                var limit = joint.AngleLimit;
                 nextTail = headWorld + VrmMath.SafeNormalize(nextTail - headWorld, restWorldDir) * length;
+                nextTail = ApplyAngleLimit(in limit, authoredWorldRot, link.RestLocalBoneAxis, headWorld, length, nextTail);
 
-                // Resolve sphere & capsule colliders.
+                // Resolve all 5 collider types using shared SpringBoneCollisionMath, then re-clamp angle limit.
                 if (spec.ColliderIndices.Length > 0 && colliders.Count > 0)
                 {
                     foreach (var colIdx in spec.ColliderIndices)
                     {
-                        if (colIdx < 0 || colIdx >= colliders.Count) continue;
+                        if ((uint)colIdx >= (uint)colliders.Count) continue;
                         var col = colliders[colIdx];
-                        if (col.NodeIndex < 0 || col.NodeIndex >= pose.WorldMatrices.Length) continue;
+                        if ((uint)col.NodeIndex >= (uint)pose.WorldMatrices.Length) continue;
                         var colWorld = pose.WorldMatrices[col.NodeIndex];
+                        var colScale = SupportsScalingAtRuntime
+                            ? VrmMath.MaxAbsComponent(VrmMath.ExtractLossyScale(colWorld))
+                            : pose.RootScale;
                         var p0 = Vector3.Transform(col.Offset, colWorld);
-                        var minDist = (col.Radius + joint.HitRadius) * pose.RootScale;
+                        if (!VrmMath.IsFinite(p0)) continue;
 
-                        if (col.Shape == VrmColliderShape.Capsule)
+                        Vector3 resolved;
+                        var collided = false;
+                        switch (col.Shape)
                         {
-                            var p1 = Vector3.Transform(col.Tail, colWorld);
-                            var closest = ClosestPointOnSegment(nextTail, p0, p1);
-                            var diff = nextTail - closest;
-                            var dist = diff.Length();
-                            if (dist < minDist)
-                            {
-                                var normal = dist > 1e-5f ? diff / dist : Vector3.UnitX;
-                                nextTail = closest + normal * minDist;
-                                nextTail = headWorld + VrmMath.SafeNormalize(nextTail - headWorld, restWorldDir) * length;
-                            }
+                            case VrmColliderShape.Capsule:
+                                var p1 = Vector3.Transform(col.Tail, colWorld);
+                                if (VrmMath.IsFinite(p1))
+                                    collided = SpringBoneCollisionMath.TryResolveCapsuleOutside(
+                                        headWorld, length, hitRadius * scale, col.Radius, colScale, p0, p1, nextTail, out resolved);
+                                else resolved = default;
+                                break;
+                            case VrmColliderShape.Plane:
+                                var normal = Vector3.TransformNormal(col.Tail, colWorld);
+                                collided = SpringBoneCollisionMath.TryResolvePlane(
+                                    p0, normal, hitRadius * scale, nextTail, out resolved);
+                                break;
+                            case VrmColliderShape.SphereInside:
+                                collided = SpringBoneCollisionMath.TryResolveSphereInside(
+                                    p0, hitRadius * scale, col.Radius * colScale, nextTail, out resolved);
+                                break;
+                            case VrmColliderShape.CapsuleInside:
+                                var p1In = Vector3.Transform(col.Tail, colWorld);
+                                if (VrmMath.IsFinite(p1In))
+                                    collided = SpringBoneCollisionMath.TryResolveCapsuleInside(
+                                        p0, p1In, hitRadius * scale, col.Radius * colScale, nextTail, out resolved);
+                                else resolved = default;
+                                break;
+                            default:
+                                collided = SpringBoneCollisionMath.TryResolveSphereOutside(
+                                    headWorld, length, hitRadius * scale, col.Radius, colScale, p0, nextTail, out resolved);
+                                break;
                         }
-                        else
+
+                        if (collided && VrmMath.IsFinite(resolved))
                         {
-                            var diff = nextTail - p0;
-                            var dist = diff.Length();
-                            if (dist < minDist)
-                            {
-                                var normal = dist > 1e-5f ? diff / dist : Vector3.UnitX;
-                                nextTail = p0 + normal * minDist;
-                                nextTail = headWorld + VrmMath.SafeNormalize(nextTail - headWorld, restWorldDir) * length;
-                            }
+                            nextTail = headWorld + VrmMath.SafeNormalize(resolved - headWorld, restWorldDir) * length;
+                            nextTail = ApplyAngleLimit(in limit, authoredWorldRot, link.RestLocalBoneAxis, headWorld, length, nextTail);
                         }
                     }
                 }
 
+                if (!VrmMath.IsFinite(nextTail)) continue;
                 link.PrevTail = link.CurrentTail;
                 link.CurrentTail = nextTail;
 
-                // Convert world tail direction into node local rotation.
-                var desiredWorldDir = VrmMath.SafeNormalize(nextTail - headWorld, restWorldDir);
-                var invParentRot = Quaternion.Inverse(parentWorldRot);
-                var desiredLocalDir = VrmMath.SafeNormalize(Vector3.Transform(desiredWorldDir, invParentRot), link.RestLocalBoneAxis);
-                var restInParentDir = VrmMath.SafeNormalize(Vector3.Transform(link.RestLocalBoneAxis, link.RestLocalRotation), link.RestLocalBoneAxis);
-                var correction = VrmMath.FromToRotation(restInParentDir, desiredLocalDir);
-                pose.LocalRotations[link.NodeIndex] = VrmMath.SafeNormalize(correction * link.RestLocalRotation);
+                if (StopWriteback) continue;
 
-                // Propagate immediately to child node so subsequent links start from exact headWorld.
+                var authoredAxisWorld = Vector3.Transform(link.RestLocalBoneAxis, authoredWorldRot);
+                var worldDelta = VrmMath.FromToRotation(authoredAxisWorld, nextTail - headWorld);
+                var worldRotation = VrmMath.SafeNormalize(worldDelta * authoredWorldRot);
+                pose.LocalRotations[link.NodeIndex] = VrmMath.SafeNormalize(Quaternion.Inverse(parentWorldRot) * worldRotation);
+
+                // Propagate immediately to child nodes so subsequent links start from exact headWorld.
                 pose.EvaluateSubtreeWorldMatrices(link.NodeIndex);
             }
         }
     }
 
-    private static Vector3 ClosestPointOnSegment(Vector3 p, Vector3 a, Vector3 b)
+    private static Vector3 ApplyAngleLimit(
+        in AngleLimitSettings limit,
+        Quaternion authoredWorldRot,
+        Vector3 boneAxis,
+        Vector3 headWorld,
+        float length,
+        Vector3 nextTail)
     {
-        var ab = b - a;
-        var denom = ab.LengthSquared();
-        if (denom < 1e-8f) return a;
-        var t = Math.Clamp(Vector3.Dot(p - a, ab) / denom, 0f, 1f);
-        return a + ab * t;
+        if (limit.Kind == AngleLimitKind.None) return nextTail;
+        var offset = limit.Offset.LengthSquared() > 1e-12f ? limit.Offset : Quaternion.Identity;
+        var limitSpace = authoredWorldRot * (VrmMath.GetAxisRotation(boneAxis) * offset);
+        var localDir = Vector3.Transform(
+            VrmMath.SafeNormalize(nextTail - headWorld, Vector3.UnitY),
+            Quaternion.Inverse(limitSpace));
+        localDir = AngleLimitMath.Apply(limit, localDir);
+        return headWorld + Vector3.Transform(localDir, limitSpace) * length;
     }
 }

@@ -21,7 +21,18 @@ public sealed class PixelEqualizerBar : Control
 
     public double Progress { get; set; } = 0.65;
     public float Energy { get; set; } = 0.85f;
-    public bool ReducedMotion { get; set; }
+    private bool _reducedMotion;
+    public bool ReducedMotion
+    {
+        get => _reducedMotion;
+        set
+        {
+            if (_reducedMotion == value) return;
+            _reducedMotion = value;
+            SyncTimer();
+            InvalidateVisual();
+        }
+    }
     public SKColor PrimaryColor { get; set; } = new(0x39, 0xC5, 0xBB);
     public SKColor SecondaryColor { get; set; } = new(0xFF, 0x2A, 0x85);
 
@@ -33,14 +44,23 @@ public sealed class PixelEqualizerBar : Control
             _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(24) };
             _timer.Tick += (_, _) =>
             {
-                if (!ReducedMotion)
+                if (!_reducedMotion && IsEffectivelyVisible)
                 {
                     _elapsed = (float)_clock.Elapsed.TotalSeconds;
                     InvalidateVisual();
                 }
             };
         }
-        _timer.Start();
+        SyncTimer();
+    }
+
+    private void SyncTimer()
+    {
+        if (_timer is null) return;
+        if (!_reducedMotion && VisualRoot is not null)
+            _timer.Start();
+        else
+            _timer.Stop();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)

@@ -203,8 +203,8 @@ public sealed partial class AvatarDrive
             }
             _owner = best;
             // Reflex traffic at priority 192+ has one-step attack, still with a soft return.
-            var seconds = !HasOwner ? ReleaseSeconds : best.Priority >= 192 ? dt : 0.08f;
-            _progress = Math.Min(1f, _progress + dt / seconds);
+            var seconds = !HasOwner ? ReleaseSeconds : best.Priority >= 192 ? MathF.Max(dt, 1e-6f) : 0.08f;
+            _progress = Math.Min(1f, _progress + MathF.Max(0f, dt) / seconds);
             return HasOwner || _progress < 1f;
         }
 
