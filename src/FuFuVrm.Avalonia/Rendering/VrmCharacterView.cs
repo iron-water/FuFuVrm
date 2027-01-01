@@ -296,6 +296,7 @@ public sealed class VrmCharacterView : Panel
     private readonly Stopwatch _wallClock = Stopwatch.StartNew();
     private readonly GlViewport _glViewport;
     private readonly Fallback2DViewport _fallbackViewport;
+    private readonly DebugGizmoOverlay _debugOverlay;
     private readonly ViewSimulationDriver _simulation = new();
     private readonly object _captureGate = new();
     private PendingCapture? _pendingCapture;
@@ -317,7 +318,9 @@ public sealed class VrmCharacterView : Panel
     private string _materialDiagnostics = string.Empty;
     private MaterialDiagnosticsReport? _lastMaterialReport;
     private bool _isOrbiting;
+    private bool _isPanning;
     private Point _lastOrbitPoint;
+    private float _targetMoverAngle;
 
     public VrmCharacterView()
     {
@@ -339,14 +342,23 @@ public sealed class VrmCharacterView : Panel
 
         _glViewport = new GlViewport(this);
         _fallbackViewport = new Fallback2DViewport(this) { IsVisible = false };
+        _debugOverlay = new DebugGizmoOverlay(this) { IsHitTestVisible = false };
         Children.Add(_glViewport);
         Children.Add(_fallbackViewport);
+        Children.Add(_debugOverlay);
     }
 
     public CharacterController Controller { get; private set; }
     public AvatarRuntime Runtime => Controller.Runtime;
     public StageCamera Camera { get; } = new();
     public ToonShaderStyle ShaderStyle { get; set; } = ToonShaderStyle.CreateMToon();
+    public VrmDebugOverlayOptions DebugOverlay { get; } = new();
+
+    /// <summary>Returns the camera used for the current viewport pass (FirstPerson POV when active, else orbital Camera).</summary>
+    public StageCamera GetActiveRenderCamera() =>
+        DebugOverlay.FirstPersonMode == FirstPersonViewMode.FirstPerson
+            ? StageCamera.CreateFirstPersonCamera(Runtime.Pose)
+            : Camera;
 
     /// <summary>The single fixed-step simulation clock driver owned by this view (read-only usage).</summary>
     public ViewSimulationDriver SimulationDriver => _simulation;
@@ -696,6 +708,7 @@ public sealed class VrmCharacterView : Panel
             _fallbackViewport.InvalidateVisual();
         else
             _glViewport.RequestNextFrameRendering();
+        _debugOverlay.InvalidateVisual();
     }
 
     /// <summary>
@@ -857,14 +870,17 @@ public sealed class VrmCharacterView : Panel
     {
         base.OnPointerMoved(e);
         var position = e.GetPosition(this);
-        if (_isOrbiting)
+        if (_isOrbiting || _isPanning)
         {
             var dx = position.X - _lastOrbitPoint.X;
             var dy = position.Y - _lastOrbitPoint.Y;
             _lastOrbitPoint = position;
             if (CameraInteractionEnabled && (Math.Abs(dx) > 0.001 || Math.Abs(dy) > 0.001))
             {
-                if (Camera.Orbit(-(float)dx * OrbitDegreesPerPixel, -(float)dy * OrbitDegreesPerPixel))
+                var changed = _isPanning
+                    ? Camera.Pan(-(float)(dx / Math.Max(1.0, Bounds.Height)) * 0.85f, (float)(dy / Math.Max(1.0, Bounds.Height)) * 0.85f)
+                    : Camera.Orbit(-(float)dx * OrbitDegreesPerPixel, -(float)dy * OrbitDegreesPerPixel);
+                if (changed)
                 {
                     CameraChanged?.Invoke(Camera);
                     RequestRedraw();
@@ -905,7 +921,8 @@ public sealed class VrmCharacterView : Panel
             return;
         }
 
-        _isOrbiting = true;
+        _isPanning = point.Properties.IsMiddleButtonPressed;
+        _isOrbiting = !_isPanning;
         _lastOrbitPoint = e.GetPosition(this);
         e.Pointer.Capture(this);
         e.Handled = true;
@@ -913,9 +930,10 @@ public sealed class VrmCharacterView : Panel
 
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
-        if (_isOrbiting)
+        if (_isOrbiting || _isPanning)
         {
             _isOrbiting = false;
+            _isPanning = false;
             e.Pointer.Capture(null);
             e.Handled = true;
         }
@@ -925,6 +943,7 @@ public sealed class VrmCharacterView : Panel
     protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
     {
         _isOrbiting = false;
+        _isPanning = false;
         base.OnPointerCaptureLost(e);
     }
 
@@ -989,9 +1008,28 @@ public sealed class VrmCharacterView : Panel
         if (elapsed <= 0 || !AutoSimulationStepping)
             return;
 
-        var advance = _simulation.AdvanceAuto((float)elapsed, dt => Controller.Step(dt));
+        var advance = _simulation.AdvanceAuto((float)elapsed, dt =>
+        {
+            if (DebugOverlay.EnableTargetMover)
+            {
+                _targetMoverAngle += dt * 42f * VrmMath.DegToRad;
+                var headY = Runtime.Pose.TryGetHumanoidWorldPosition(HumanoidBone.Head, out var hp) ? hp.Y : 1.45f;
+                var root = Runtime.Pose.RootPosition;
+                var target = new Vector3(
+                    root.X + MathF.Sin(_targetMoverAngle) * 1.4f,
+                    headY + MathF.Cos(_targetMoverAngle * 0.6f) * 0.45f,
+                    root.Z + 1.55f + MathF.Cos(_targetMoverAngle) * 0.55f);
+                DebugOverlay.TargetMoverWorldPosition = target;
+                Controller.LookAtWorld(target);
+            }
+            Controller.Step(dt);
+        });
         if (advance.Accepted)
+        {
             NotifyDriveSkippedElapsed(advance.DroppedSeconds);
+            if (DebugOverlay.AnyOverlayVisible)
+                Dispatcher.UIThread.Post(() => _debugOverlay.InvalidateVisual());
+        }
     }
 
     private void NotifyDriveSkippedElapsed(float droppedSeconds)
@@ -1328,7 +1366,8 @@ public sealed class VrmCharacterView : Panel
                 {
                     try
                     {
-                        _renderer.Render(owner.Runtime, owner.Camera, owner.ShaderStyle, pixelW, pixelH);
+                        var activeCam = owner.GetActiveRenderCamera();
+                        _renderer.Render(owner.Runtime, activeCam, owner.ShaderStyle, pixelW, pixelH, owner.DebugOverlay, scaling);
                         _consecutiveRenderErrors = 0;
                     }
                     catch (Exception ex)
@@ -1359,14 +1398,15 @@ public sealed class VrmCharacterView : Panel
         {
             base.Render(context);
             owner.AdvanceSimulationForFrame();
-            context.Custom(new FallbackDrawOp(new Rect(Bounds.Size), owner.Runtime, owner.Camera, owner.ShaderStyle));
+            context.Custom(new FallbackDrawOp(new Rect(Bounds.Size), owner.Runtime, owner.GetActiveRenderCamera(), owner.ShaderStyle, owner.DebugOverlay));
         }
 
         private sealed class FallbackDrawOp(
             Rect bounds,
             AvatarRuntime runtime,
             StageCamera camera,
-            ToonShaderStyle style) : ICustomDrawOperation
+            ToonShaderStyle style,
+            VrmDebugOverlayOptions overlay) : ICustomDrawOperation
         {
             public Rect Bounds { get; } = bounds;
             public bool Equals(ICustomDrawOperation? other) => false;
@@ -1385,6 +1425,18 @@ public sealed class VrmCharacterView : Panel
                     style,
                     (float)Bounds.Width,
                     (float)Bounds.Height);
+
+                if (overlay.ShowFaceCameraPiP && Bounds.Width > 180 && Bounds.Height > 180)
+                {
+                    var size = (float)Math.Clamp(overlay.FaceCameraSizeDip, 96, (int)Math.Min(Bounds.Width, Bounds.Height) / 2);
+                    var rect = new SkiaSharp.SKRect(14f, (float)Bounds.Height - size - 14f, 14f + size, (float)Bounds.Height - 14f);
+                    lease.SkCanvas.Save();
+                    lease.SkCanvas.ClipRect(rect);
+                    lease.SkCanvas.DrawRect(rect, new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(18, 24, 38, 220) });
+                    lease.SkCanvas.Translate(rect.Left, rect.Top);
+                    Fallback2DAvatarPainter.Draw(lease.SkCanvas, runtime, StageCamera.CreateFaceCamera(runtime.Pose), style, size, size);
+                    lease.SkCanvas.Restore();
+                }
             }
         }
     }

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
@@ -23,6 +24,9 @@ public static class VrmLoader
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         var fullPath = Path.GetFullPath(path);
         var bytes = File.ReadAllBytes(fullPath);
+        if (IsZipArchive(fullPath, bytes))
+            return LoadFromZipBytes(bytes);
+
         var baseDir = Path.GetDirectoryName(fullPath);
         if (GlbContainer.HasGlbMagic(bytes))
         {
@@ -43,6 +47,8 @@ public static class VrmLoader
         return await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (IsZipArchive(fullPath, bytes))
+                return LoadFromZipBytes(bytes);
             if (GlbContainer.HasGlbMagic(bytes))
             {
                 var chunks = GlbContainer.Read(bytes);
@@ -50,6 +56,64 @@ public static class VrmLoader
             }
             return ParseDocument(StripUtf8Bom(bytes), [], baseDir);
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Loads the first VRM/GLB/glTF avatar contained inside a .zip archive (with zip-bomb bounds).</summary>
+    public static VrmDocument LoadFromZipBytes(ReadOnlySpan<byte> zipBytes)
+    {
+        if (zipBytes.Length > GlbContainer.DefaultMaxStreamBytes)
+            throw new InvalidDataException($"ZIP archive exceeds maximum allowed size ({GlbContainer.DefaultMaxStreamBytes} bytes).");
+
+        using var ms = new MemoryStream(zipBytes.ToArray(), writable: false);
+        using var archive = new ZipArchive(ms, ZipArchiveMode.Read, leaveOpen: false);
+        ZipArchiveEntry? target = null;
+        var bestRank = int.MaxValue;
+        foreach (var entry in archive.Entries)
+        {
+            if (string.IsNullOrEmpty(entry.Name)) continue;
+            var ext = Path.GetExtension(entry.Name).ToLowerInvariant();
+            var rank = ext switch { ".vrm" => 0, ".glb" => 1, ".gltf" => 2, _ => int.MaxValue };
+            if (rank < bestRank)
+            {
+                bestRank = rank;
+                target = entry;
+            }
+        }
+
+        if (target is null)
+            throw new InvalidDataException("ZIP archive does not contain a .vrm, .glb, or .gltf model.");
+
+        var data = ReadZipEntryBounded(target, DefaultMaxResourceBytes);
+        if (GlbContainer.HasGlbMagic(data))
+        {
+            var chunks = GlbContainer.Read(data);
+            return ParseDocument(chunks.JsonUtf8, chunks.BinaryBuffer, null);
+        }
+
+        return ParseDocument(StripUtf8Bom(data), [], null);
+    }
+
+    private static bool IsZipArchive(string path, ReadOnlySpan<byte> bytes) =>
+        Path.GetExtension(path).Equals(".zip", StringComparison.OrdinalIgnoreCase)
+        || (bytes.Length >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04);
+
+    private static byte[] ReadZipEntryBounded(ZipArchiveEntry entry, int maxBytes)
+    {
+        if (entry.Length > maxBytes)
+            throw new InvalidDataException($"ZIP entry '{entry.Name}' exceeds maximum allowed size ({maxBytes} bytes).");
+        using var stream = entry.Open();
+        using var ms = new MemoryStream();
+        var buf = new byte[81920];
+        long total = 0;
+        int read;
+        while ((read = stream.Read(buf, 0, buf.Length)) > 0)
+        {
+            total += read;
+            if (total > maxBytes)
+                throw new InvalidDataException($"ZIP entry '{entry.Name}' exceeds maximum allowed uncompressed size ({maxBytes} bytes).");
+            ms.Write(buf, 0, read);
+        }
+        return ms.ToArray();
     }
 
     public static VrmDocument LoadFromStream(Stream stream)
@@ -127,11 +191,7 @@ public static class VrmLoader
         var firstPersonOffset = Vector3.Zero;
         var lookAt = new VrmLookAtSpec();
         var spec = VrmSpecVersion.GltfOnly;
-        var title = "Untitled";
-        var version = string.Empty;
-        var author = string.Empty;
-        var license = string.Empty;
-        var thumbnailIndex = -1;
+        var metadata = new VrmMetadata("Untitled", string.Empty, string.Empty, string.Empty, VrmSpecVersion.GltfOnly);
         var vrmaHumanoid = new Dictionary<HumanoidBone, int>();
         var vrmaExpressionNodes = new Dictionary<int, List<string>>();
         var vrmaLookAtNode = -1;
@@ -143,7 +203,7 @@ public static class VrmLoader
             if (extensions.TryGetProperty("VRMC_vrm", out var vrm1) && vrm1.ValueKind == JsonValueKind.Object)
             {
                 spec = VrmSpecVersion.Vrm1;
-                ParseVrm1Metadata(vrm1, ref title, ref version, ref author, ref license, ref thumbnailIndex);
+                metadata = ParseVrm1Metadata(vrm1);
                 ParseVrm1Humanoid(vrm1, humanoid, nodes.Count, diagnostics);
                 ParseVrm1Expressions(vrm1, nodes, meshes, materials.Count, expressions, diagnostics);
                 lookAt = ParseVrm1LookAt(vrm1);
@@ -152,7 +212,7 @@ public static class VrmLoader
             else if (extensions.TryGetProperty("VRM", out var vrm0) && vrm0.ValueKind == JsonValueKind.Object)
             {
                 spec = VrmSpecVersion.Vrm0;
-                ParseVrm0Metadata(vrm0, ref title, ref version, ref author, ref license, ref thumbnailIndex);
+                metadata = ParseVrm0Metadata(vrm0);
                 ParseVrm0Humanoid(vrm0, humanoid, nodes.Count, diagnostics);
                 ParseVrm0Expressions(vrm0, meshes, materials, expressions, diagnostics);
                 lookAt = ParseVrm0LookAt(vrm0, out firstPersonBone, out firstPersonOffset);
@@ -191,7 +251,7 @@ public static class VrmLoader
 
         var document = new VrmDocument
         {
-            Metadata = new VrmMetadata(title, version, author, license, spec) { ThumbnailImageIndex = thumbnailIndex },
+            Metadata = metadata,
             Nodes = nodes,
             RootNodeIndices = rootNodes,
             Meshes = meshes,
@@ -1200,25 +1260,93 @@ public static class VrmLoader
         return skins;
     }
 
-    private static void ParseVrm0Metadata(JsonElement vrm0, ref string title, ref string version, ref string author, ref string license, ref int thumbnailIndex)
+    private static VrmMetadata ParseVrm0Metadata(JsonElement vrm0)
     {
-        if (!vrm0.TryGetProperty("meta", out var meta) || meta.ValueKind != JsonValueKind.Object) return;
-        title = GetString(meta, "title", title);
-        version = GetString(meta, "version", version);
-        author = GetString(meta, "author", author);
-        license = GetString(meta, "licenseName", license);
-        thumbnailIndex = GetInt(meta, "texture", thumbnailIndex);
+        if (!vrm0.TryGetProperty("meta", out var meta) || meta.ValueKind != JsonValueKind.Object)
+            return new VrmMetadata("Untitled", string.Empty, string.Empty, string.Empty, VrmSpecVersion.Vrm0);
+
+        var title = GetString(meta, "title", "Untitled");
+        var version = GetString(meta, "version", string.Empty);
+        var author = GetString(meta, "author", string.Empty);
+        var rawLicense = GetString(meta, "licenseName", string.Empty);
+        var otherLicenseUrl = GetString(meta, "otherLicenseUrl", string.Empty);
+        var reference = GetString(meta, "reference", string.Empty);
+        return new VrmMetadata(title, version, author, rawLicense, VrmSpecVersion.Vrm0)
+        {
+            ThumbnailImageIndex = GetInt(meta, "texture", -1),
+            Authors = string.IsNullOrWhiteSpace(author) ? [] : [author],
+            ContactInformation = GetString(meta, "contactInformation", string.Empty),
+            References = string.IsNullOrWhiteSpace(reference) ? [] : [reference],
+            AvatarPermission = GetString(meta, "allowedUserName", string.Empty),
+            AllowExcessivelyViolentUsage = GetString(meta, "violentUssageName", GetString(meta, "violentUsageName", string.Empty)),
+            AllowExcessivelySexualUsage = GetString(meta, "sexualUssageName", GetString(meta, "sexualUsageName", string.Empty)),
+            CommercialUsage = GetString(meta, "commercialUssageName", GetString(meta, "commercialUsageName", string.Empty)),
+            OtherPermissionUrl = GetString(meta, "otherPermissionUrl", string.Empty),
+            RawLicenseName = rawLicense,
+            LicenseUrl = otherLicenseUrl,
+            OtherLicenseUrl = otherLicenseUrl
+        };
     }
 
-    private static void ParseVrm1Metadata(JsonElement vrm1, ref string title, ref string version, ref string author, ref string license, ref int thumbnailIndex)
+    private static VrmMetadata ParseVrm1Metadata(JsonElement vrm1)
     {
-        if (!vrm1.TryGetProperty("meta", out var meta) || meta.ValueKind != JsonValueKind.Object) return;
-        title = GetString(meta, "name", title);
-        version = GetString(meta, "version", version);
-        if (meta.TryGetProperty("authors", out var authors) && authors.ValueKind == JsonValueKind.Array)
-            author = string.Join(", ", authors.EnumerateArray().Where(a => a.ValueKind == JsonValueKind.String).Select(a => a.GetString()).Where(s => !string.IsNullOrWhiteSpace(s)));
-        license = GetString(meta, "licenseUrl", GetString(meta, "commercialUsage", license));
-        thumbnailIndex = GetInt(meta, "thumbnailImage", thumbnailIndex);
+        if (!vrm1.TryGetProperty("meta", out var meta) || meta.ValueKind != JsonValueKind.Object)
+            return new VrmMetadata("Untitled", string.Empty, string.Empty, string.Empty, VrmSpecVersion.Vrm1);
+
+        var title = GetString(meta, "name", "Untitled");
+        var version = GetString(meta, "version", string.Empty);
+        var authors = GetStringArray(meta, "authors");
+        var author = string.Join(", ", authors);
+        var licenseUrl = GetString(meta, "licenseUrl", string.Empty);
+        var commercial = GetString(meta, "commercialUsage", string.Empty);
+        var license = !string.IsNullOrWhiteSpace(licenseUrl) ? licenseUrl : commercial;
+        return new VrmMetadata(title, version, author, license, VrmSpecVersion.Vrm1)
+        {
+            ThumbnailImageIndex = GetInt(meta, "thumbnailImage", -1),
+            Authors = authors,
+            CopyrightInformation = GetString(meta, "copyrightInformation", string.Empty),
+            ContactInformation = GetString(meta, "contactInformation", string.Empty),
+            References = GetStringArray(meta, "references"),
+            ThirdPartyLicenses = GetString(meta, "thirdPartyLicenses", string.Empty),
+            AvatarPermission = GetString(meta, "avatarPermission", string.Empty),
+            AllowExcessivelyViolentUsage = GetBoolOrString(meta, "allowExcessivelyViolentUsage"),
+            AllowExcessivelySexualUsage = GetBoolOrString(meta, "allowExcessivelySexualUsage"),
+            CommercialUsage = commercial,
+            AllowPoliticalOrReligiousUsage = GetBoolOrString(meta, "allowPoliticalOrReligiousUsage"),
+            AllowAntisocialOrHateUsage = GetBoolOrString(meta, "allowAntisocialOrHateUsage"),
+            CreditNotation = GetString(meta, "creditNotation", string.Empty),
+            AllowRedistribution = GetBoolOrString(meta, "allowRedistribution"),
+            Modification = GetString(meta, "modification", string.Empty),
+            LicenseUrl = licenseUrl,
+            OtherLicenseUrl = GetString(meta, "otherLicenseUrl", string.Empty)
+        };
+    }
+
+    private static string[] GetStringArray(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out var arr) || arr.ValueKind != JsonValueKind.Array) return [];
+        var list = new List<string>();
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String)
+            {
+                var s = item.GetString();
+                if (!string.IsNullOrWhiteSpace(s)) list.Add(s);
+            }
+        }
+        return list.ToArray();
+    }
+
+    private static string GetBoolOrString(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out var v)) return string.Empty;
+        return v.ValueKind switch
+        {
+            JsonValueKind.True => "Allow",
+            JsonValueKind.False => "Disallow",
+            JsonValueKind.String => v.GetString() ?? string.Empty,
+            _ => string.Empty
+        };
     }
 
     private static void ParseVrm0Humanoid(JsonElement vrm0, Dictionary<HumanoidBone, int> map, int nodeCount, List<VrmDiagnostic> diagnostics)

@@ -42,6 +42,22 @@ public sealed class CharacterMotionMixer
     public VrmAnimationClip? ActiveBaseClip => _baseClip;
     public VrmAnimationClip? ActiveOverlayClip => _overlayClip;
     public bool IsPlayingOverlay => _overlayClip is not null;
+    public float BaseTimeSeconds => _baseTime;
+    public float BaseDurationSeconds => _baseClip?.Duration ?? 0f;
+    public bool BaseLooping { get => _baseLoop; set => _baseLoop = value; }
+    public float BaseSpeed
+    {
+        get => _baseSpeed;
+        set { if (float.IsFinite(value)) _baseSpeed = Math.Clamp(value, 0f, 4f); }
+    }
+
+    /// <summary>Seeks the active base clip to an exact timestamp (seconds), ending any crossfade.</summary>
+    public void SeekBase(float timeSeconds)
+    {
+        if (!float.IsFinite(timeSeconds) || _baseClip is null) return;
+        EndFade();
+        _baseTime = _baseClip.Duration > 0f ? Math.Clamp(timeSeconds, 0f, _baseClip.Duration) : 0f;
+    }
 
     /// <summary>
     /// Crossfades the base layer. A live source keeps playing until interrupted; a new fade then

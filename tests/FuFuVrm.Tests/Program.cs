@@ -77,6 +77,7 @@ var tests = new List<(string Name, Action Run)>
     ("AvatarSimulationClock_Replay100msPauseWithAndWithoutDrop", AvatarReplayTests.PauseAndCatchUp),
     ("Audit_RegressionsAndExtendedSpec", AuditRegressionTests.Run)
 };
+UniVrmParityTests.RegisterAll((name, body) => tests.Add((name, body)));
 FuFuVrm.Tests.Spec.SpecSuiteTests.RunAll((name, body) => tests.Add((name, body)));
 
 var failed = 0;

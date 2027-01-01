@@ -210,21 +210,66 @@ internal static class Program
         ctrl.Expressions.ClearManualOverrides();
         if (ctrl.Expressions.GetManualOverride("happy") != 0f) return false;
 
+        // AutoEmotions & AutoLipSync (AIUEO) cycling + runtime expression rule override
+        ctrl.Expressions.EnableAutoEmotions = true;
+        ctrl.Expressions.EnableAutoLipSync = true;
+        for (var i = 0; i < 45; i++) ctrl.Step(1f / 30f);
+        if (ctrl.Runtime.Pose.GetResolvedExpressionWeight("happy") <= 0.1f) return false;
+        ctrl.Expressions.EnableAutoEmotions = false;
+        ctrl.Expressions.EnableAutoLipSync = false;
+
+        ctrl.Runtime.Pose.SetExpressionRuleOverride("happy", new ExpressionRuleOverride(true, VrmExpressionOverride.Block, VrmExpressionOverride.None, VrmExpressionOverride.None));
+        ctrl.Runtime.Pose.SetExpressionWeight("happy", 0.6f);
+        ctrl.Runtime.Pose.SetExpressionWeight("blink", 1f);
+        if (ctrl.Runtime.Pose.GetResolvedExpressionWeight("happy") < 0.99f || ctrl.Runtime.Pose.GetResolvedExpressionWeight("blink") > 0.01f) return false;
+        ctrl.Runtime.Pose.ClearExpressionRuleOverrides();
+        ctrl.Runtime.Pose.ClearExpressions();
+
+        // T-Pose, PastePose round-trip, Cloth, Reconstruct, Material override, Validator, Exporter, MeshUtility, Showcase
+        var poseJson = VrmPoseSerializer.ExportPoseJson(ctrl.Runtime.Pose);
+        var pastedClip = VrmPoseSerializer.ParsePoseClip(poseJson);
+        if (pastedClip.Channels.Count == 0) return false;
+
+        ctrl.Runtime.Cloth.Enabled = true;
+        ctrl.Runtime.Cloth.Reset(ctrl.Runtime.Pose);
+        ctrl.Step(1f / 60f);
+        if (!ctrl.Runtime.Cloth.IsInitialized) return false;
+        ctrl.Runtime.Cloth.Enabled = false;
+
+        var springCtrl = new CharacterController(doc);
         var tail = doc.SpringBoneChains.First(c => c.Name == "TwinTailLeft");
         var tipIdx = tail.JointNodeIndices[^1];
-        ctrl.Runtime.AmbientWind = Vector3.Zero;
-        ctrl.Runtime.EnableSubtleBreathing = false;
-        ctrl.Runtime.EnableSpringBones = false;
-        var restTip = ctrl.Runtime.Pose.GetNodeWorldPosition(tipIdx);
-        ctrl.Runtime.ConstantExternalForce = new Vector3(12f, 0f, 0f);
-        for (var i = 0; i < 15; i++) ctrl.Step(1f / 60f);
-        var disabledTip = ctrl.Runtime.Pose.GetNodeWorldPosition(tipIdx);
+        springCtrl.Runtime.AmbientWind = Vector3.Zero;
+        springCtrl.Runtime.EnableSubtleBreathing = false;
+        springCtrl.Runtime.EnableSpringBones = false;
+        var restTip = springCtrl.Runtime.Pose.GetNodeWorldPosition(tipIdx);
+        springCtrl.Runtime.ConstantExternalForce = new Vector3(12f, 0f, 0f);
+        for (var i = 0; i < 15; i++) springCtrl.Step(1f / 60f);
+        var disabledTip = springCtrl.Runtime.Pose.GetNodeWorldPosition(tipIdx);
         if (Vector3.Distance(restTip, disabledTip) > 1e-4f) return false;
 
-        ctrl.Runtime.EnableSpringBones = true;
-        for (var i = 0; i < 30; i++) ctrl.Step(1f / 60f);
-        var blownTip = ctrl.Runtime.Pose.GetNodeWorldPosition(tipIdx);
-        return blownTip.X > restTip.X + 0.02f;
+        springCtrl.Runtime.EnableSpringBones = true;
+        springCtrl.Runtime.SpringBones.Reconstruct(springCtrl.Runtime.Pose);
+        for (var i = 0; i < 30; i++) springCtrl.Step(1f / 60f);
+        var blownTip = springCtrl.Runtime.Pose.GetNodeWorldPosition(tipIdx);
+        if (blownTip.X <= restTip.X + 0.02f) return false;
+
+        var report = VrmValidator.Validate(doc);
+        if (!report.IsValid || report.ArKit52.TotalCount != 52) return false;
+
+        var exported = FuFuVrm.Export.VrmDocumentExporter.Export(doc, ctrl.Runtime.Pose);
+        if (!exported.IsRoundTripClean || exported.GlbBytes.Length < 1024) return false;
+
+        var combined = MeshUtility.CombineMeshes(doc);
+        if (combined.After.MeshCount < 1) return false;
+
+        var showcase = FuFuVrm.MToon.MToonShowcaseRenderer.Render(cellSize: 32);
+        if (showcase.Rows.Count != 14 || showcase.BgraPixels.Length != showcase.Width * showcase.Height * 4) return false;
+
+        var (mZip, mBvh) = Showcase.SelectFiles(["avatar.zip", "walk.bvh"]);
+        if (mZip is null || mBvh is null) return false;
+
+        return true;
     }
 
     private static int RunHeadlessSmokeTest()

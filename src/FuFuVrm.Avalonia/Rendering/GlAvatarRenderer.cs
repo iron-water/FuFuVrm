@@ -393,14 +393,20 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         _drawOrder = new int[_blended.Length];
     }
 
-    public void Render(AvatarRuntime runtime, StageCamera camera, ToonShaderStyle style, int pixelWidth, int pixelHeight)
+    public void Render(
+        AvatarRuntime runtime,
+        StageCamera camera,
+        ToonShaderStyle style,
+        int pixelWidth,
+        int pixelHeight,
+        VrmDebugOverlayOptions? overlay = null,
+        double renderScaling = 1.0)
     {
         if (_disposed || pixelWidth <= 0 || pixelHeight <= 0) return;
 
         EnsureUploaded(runtime.Document, style.EnableSrgb);
         var gl = _procs.Gl;
         var pose = runtime.Pose;
-        var vp = camera.CreateViewProjection(pixelWidth / (float)pixelHeight);
         var lightDir = VrmMath.SafeNormalize(style.LightDirection, new Vector3(0.4f, 0.6f, 0.7f));
         var overrideBlend = Math.Clamp(style.StyleOverrideBlend, 0f, 1f);
 
@@ -421,11 +427,60 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             GlProcTable.GL_ONE_MINUS_SRC_ALPHA);
         _procs.FrontFace(GlProcTable.GL_CCW);
 
-        // Optional ground contact shadow; drawn before the avatar so the character covers it where it stands.
-        if (style.GroundShadowEnabled)
-            DrawGroundShadow(gl, pose, style, vp);
+        // Refresh dynamic vertex buffers (morph targets or >52-bone CPU skinning) once per frame.
+        UpdateDynamicVertexBuffers(gl, pose);
 
-        // Refresh dynamic vertex buffers (morph targets or >52-bone CPU skinning).
+        var fpMode = overlay?.FirstPersonMode ?? FirstPersonViewMode.ThirdPerson;
+        var mainVp = camera.CreateViewProjection(pixelWidth / (float)pixelHeight);
+        if (style.GroundShadowEnabled && fpMode != FirstPersonViewMode.FirstPerson)
+            DrawGroundShadow(gl, pose, style, mainVp);
+
+        DrawAvatarPass(gl, runtime, pose, camera, style, mainVp, pixelHeight, lightDir, overrideBlend, fpMode);
+
+        // Optional FaceCamera Picture-in-Picture pass (matches UniVRM VRM10Viewer FaceCameraTarget).
+        if (overlay is { ShowFaceCameraPiP: true } && _procs.HasScissor)
+        {
+            var scale = Math.Max(1.0, renderScaling);
+            var pipSize = Math.Clamp((int)Math.Round(overlay.FaceCameraSizeDip * scale), 64, Math.Min(pixelWidth, pixelHeight) / 2);
+            var margin = (int)Math.Round(14 * scale);
+            var pipX = margin;
+            var pipY = margin; // OpenGL origin is bottom-left.
+            var faceCam = StageCamera.CreateFaceCamera(pose);
+            var faceVp = faceCam.CreateViewProjection(1f);
+
+            gl.Enable(GlProcTable.GL_SCISSOR_TEST);
+            _procs.Scissor(pipX, pipY, pipSize, pipSize);
+            gl.Viewport(pipX, pipY, pipSize, pipSize);
+            gl.ClearColor(0.07f, 0.09f, 0.14f, 0.86f);
+            gl.DepthMask(1);
+            gl.Clear(GlProcTable.GL_COLOR_BUFFER_BIT | GlProcTable.GL_DEPTH_BUFFER_BIT);
+
+            DrawAvatarPass(gl, runtime, pose, faceCam, style, faceVp, pipSize, lightDir, overrideBlend, FirstPersonViewMode.ThirdPerson);
+
+            gl.Disable(GlProcTable.GL_SCISSOR_TEST);
+            gl.Viewport(0, 0, pixelWidth, pixelHeight);
+        }
+
+        // Restore clean GL state for Avalonia compositor.
+        gl.DepthMask(1);
+        gl.Disable(GlProcTable.GL_CULL_FACE);
+        gl.Disable(GlProcTable.GL_DEPTH_TEST);
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE4);
+        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE3);
+        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE2);
+        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE1);
+        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
+        gl.ActiveTexture(GlProcTable.GL_TEXTURE0);
+        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
+        gl.BindVertexArray(0);
+        gl.UseProgram(0);
+    }
+
+    private void UpdateDynamicVertexBuffers(GlInterface gl, AvatarPose pose)
+    {
         var computedSkins = new HashSet<int>();
         foreach (var gpu in _primitives)
         {
@@ -457,7 +512,28 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
                     (nint)vPtr);
             }
         }
+    }
 
+    private static bool IsPrimitiveVisibleInView(AvatarPose pose, GpuPrimitive gpu, FirstPersonViewMode mode)
+    {
+        if (mode == FirstPersonViewMode.Both) return true;
+        var flag = pose.GetEffectiveFirstPersonFlag(gpu.NodeIndex, FuFuVrm.Spec.VrmFirstPersonFlag.Auto);
+        var vis = FuFuVrm.FirstPerson.FirstPersonSemantics.GetVisibility(flag, isSelf: true);
+        return mode == FirstPersonViewMode.FirstPerson ? vis.FirstPerson : vis.ThirdPerson;
+    }
+
+    private void DrawAvatarPass(
+        GlInterface gl,
+        AvatarRuntime runtime,
+        AvatarPose pose,
+        StageCamera camera,
+        ToonShaderStyle style,
+        Matrix4x4 vp,
+        int viewportHeight,
+        Vector3 lightDir,
+        float overrideBlend,
+        FirstPersonViewMode fpMode)
+    {
         var alphaToCoverage = style.AlphaToCoverage;
         if (alphaToCoverage)
         {
@@ -472,7 +548,7 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             gl.Uniform1i(_outlineLoc.BaseTex, MaterialPlan.BaseColorTextureUnit);
             gl.Uniform1i(_outlineLoc.AlphaToCoverage, alphaToCoverage ? 1 : 0);
             gl.Uniform1i(_outlineLoc.SrgbOutput, style.EnableSrgb ? 1 : 0);
-            gl.Uniform1f(_outlineLoc.ViewportHeight, pixelHeight);
+            gl.Uniform1f(_outlineLoc.ViewportHeight, viewportHeight);
             _procs.Uniform3f(_outlineLoc.LightDir, lightDir.X, lightDir.Y, lightDir.Z);
             _procs.Uniform3f(_outlineLoc.LightColor, style.LightColor.X, style.LightColor.Y, style.LightColor.Z);
             gl.Enable(GlProcTable.GL_CULL_FACE);
@@ -481,26 +557,28 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
 
             foreach (var gpu in _primitives)
             {
-                if (!gpu.Plan.DrawsOutline) continue;
-                if (gpu.Material.IsMToon && gpu.Material.OutlineWidthMode == FuFuVrm.MToon.MToonOutlineWidthMode.None) continue;
+                if (!IsPrimitiveVisibleInView(pose, gpu, fpMode)) continue;
+                var mat = pose.GetEffectiveMaterial(gpu.Plan.MaterialIndex);
+                if (mat.AlphaMode == VrmAlphaMode.Blend) continue;
+                if (mat.IsMToon && mat.OutlineWidthMode == FuFuVrm.MToon.MToonOutlineWidthMode.None) continue;
 
                 BindSkinOrModel(gl, pose, gpu, _outlineLoc.Model, _outlineLoc.UseSkinning, _outlineLoc.Bones);
                 var outlineWidth = style.UseFaithfulMToon
-                    ? style.OutlineWidth * gpu.Material.OutlineWidth
+                    ? style.OutlineWidth * mat.OutlineWidth
                     : style.OutlineWidth;
                 if (outlineWidth <= 1e-6f) continue;
 
                 gl.Uniform1f(_outlineLoc.OutlineWidth, outlineWidth);
-                gl.Uniform1i(_outlineLoc.OutlineWidthMode, (int)gpu.Material.OutlineWidthMode);
-                gl.Uniform1f(_outlineLoc.OutlineLightingMix, gpu.Material.OutlineLightingMixFactor);
-                var colors = pose.GetMaterial(gpu.Plan.MaterialIndex, gpu.Material);
-                var st = colors.TextureTransform;
+                gl.Uniform1i(_outlineLoc.OutlineWidthMode, (int)mat.OutlineWidthMode);
+                gl.Uniform1f(_outlineLoc.OutlineLightingMix, mat.OutlineLightingMixFactor);
+                var colors = pose.GetMaterial(gpu.Plan.MaterialIndex, mat);
+                var st = ComputeAnimatedUvST(colors.TextureTransform, mat, runtime.ElapsedSeconds);
                 _procs.Uniform4f(_outlineUv, st.X, st.Y, st.Z, st.W);
                 _procs.Uniform4f(_outlineLoc.BaseColor, colors.BaseColorFactor.X, colors.BaseColorFactor.Y, colors.BaseColorFactor.Z, colors.BaseColorFactor.W);
                 var oc = Vector3.Lerp(colors.OutlineColor, style.OutlineColor, overrideBlend);
                 _procs.Uniform3f(_outlineLoc.OutlineColor, oc.X, oc.Y, oc.Z);
-                gl.Uniform1i(_outlineLoc.AlphaMode, (int)gpu.Material.AlphaMode);
-                gl.Uniform1f(_outlineLoc.AlphaCutoff, gpu.Material.AlphaCutoff);
+                gl.Uniform1i(_outlineLoc.AlphaMode, (int)mat.AlphaMode);
+                gl.Uniform1f(_outlineLoc.AlphaCutoff, mat.AlphaCutoff);
                 BindBaseTexture(gl, gpu.BaseTextureId);
 
                 gl.BindVertexArray(gpu.Vao);
@@ -533,31 +611,21 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         gl.Uniform1i(_toonLoc.SrgbOutput, style.EnableSrgb ? 1 : 0);
         gl.Uniform1f(_toonLoc.Time, runtime.ElapsedSeconds);
 
-        DrawToonBucket(gl, pose, style, blendPass: false, alphaToCoverage, camera.Eye);
+        DrawToonBucket(gl, pose, style, blendPass: false, alphaToCoverage, camera.Eye, fpMode, runtime.ElapsedSeconds);
 
         if (alphaToCoverage)
         {
             gl.Disable(GlProcTable.GL_SAMPLE_ALPHA_TO_COVERAGE);
         }
 
-        DrawToonBucket(gl, pose, style, blendPass: true, alphaToCoverage: false, camera.Eye);
+        DrawToonBucket(gl, pose, style, blendPass: true, alphaToCoverage: false, camera.Eye, fpMode, runtime.ElapsedSeconds);
+    }
 
-        // Restore clean GL state for Avalonia compositor.
-        gl.DepthMask(1);
-        gl.Disable(GlProcTable.GL_CULL_FACE);
-        gl.Disable(GlProcTable.GL_DEPTH_TEST);
-        gl.ActiveTexture(GlProcTable.GL_TEXTURE4);
-        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
-        gl.ActiveTexture(GlProcTable.GL_TEXTURE3);
-        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
-        gl.ActiveTexture(GlProcTable.GL_TEXTURE2);
-        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
-        gl.ActiveTexture(GlProcTable.GL_TEXTURE1);
-        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
-        gl.ActiveTexture(GlProcTable.GL_TEXTURE0);
-        gl.BindTexture(GlProcTable.GL_TEXTURE_2D, 0);
-        gl.BindVertexArray(0);
-        gl.UseProgram(0);
+    private static Vector4 ComputeAnimatedUvST(Vector4 st, VrmMaterial mat, float elapsed)
+    {
+        if (MathF.Abs(mat.UvAnimationScrollXSpeed) <= 1e-5f && MathF.Abs(mat.UvAnimationScrollYSpeed) <= 1e-5f)
+            return st;
+        return new Vector4(st.X, st.Y, st.Z + mat.UvAnimationScrollXSpeed * elapsed, st.W + mat.UvAnimationScrollYSpeed * elapsed);
     }
 
     private void DrawGroundShadow(GlInterface gl, AvatarPose pose, ToonShaderStyle style, Matrix4x4 vp)
@@ -591,7 +659,15 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         gl.Enable(GlProcTable.GL_DEPTH_TEST);
     }
 
-    private void DrawToonBucket(GlInterface gl, AvatarPose pose, ToonShaderStyle style, bool blendPass, bool alphaToCoverage, Vector3 cameraEye)
+    private void DrawToonBucket(
+        GlInterface gl,
+        AvatarPose pose,
+        ToonShaderStyle style,
+        bool blendPass,
+        bool alphaToCoverage,
+        Vector3 cameraEye,
+        FirstPersonViewMode fpMode,
+        float elapsedSeconds)
     {
         gl.Uniform1i(_toonLoc.AlphaToCoverage, alphaToCoverage ? 1 : 0);
 
@@ -601,26 +677,49 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
             for (var i = 0; i < _primitives.Count; i++)
             {
                 var gpu = _primitives[i];
-                if (gpu.Plan.Pass != MaterialPass.Opaque) continue;
-                DrawToonPrimitive(gl, pose, style, gpu);
+                var mat = pose.GetEffectiveMaterial(gpu.Plan.MaterialIndex);
+                if (mat.AlphaMode == VrmAlphaMode.Blend) continue;
+                if (!IsPrimitiveVisibleInView(pose, gpu, fpMode)) continue;
+                DrawToonPrimitive(gl, pose, style, gpu, mat, elapsedSeconds);
             }
             return;
         }
 
-        if (_blended.Length == 0) return;
-        for (var i = 0; i < _blended.Length; i++)
+        // Collect currently blended primitives (supports live AlphaMode override to Blend).
+        var blendedList = new List<GpuPrimitive>();
+        for (var i = 0; i < _primitives.Count; i++)
         {
-            var gpu = _blended[i];
-            _drawCenters[i] = Vector3.Transform(gpu.BindSpaceCenter, pose.WorldMatrices[gpu.NodeIndex]);
+            var gpu = _primitives[i];
+            var mat = pose.GetEffectiveMaterial(gpu.Plan.MaterialIndex);
+            if (mat.AlphaMode != VrmAlphaMode.Blend) continue;
+            if (!IsPrimitiveVisibleInView(pose, gpu, fpMode)) continue;
+            blendedList.Add(gpu);
         }
-        MaterialDrawOrder.SortBackToFront(_drawCenters, cameraEye, _drawOrder, _drawQueues);
-        foreach (var index in _drawOrder)
+        if (blendedList.Count == 0) return;
+        if (_drawCenters.Length < blendedList.Count)
         {
-            var gpu = _blended[index];
-            // Some MToon meshes draw the visible surface before a tinted layer behind it,
-            // even within a single draw. Depth testing alone cannot hide that layer.
-            gl.DepthMask(gpu.Plan.WritesDepth ? 1 : 0);
-            DrawToonPrimitive(gl, pose, style, gpu);
+            _drawCenters = new Vector3[blendedList.Count];
+            _drawOrder = new int[blendedList.Count];
+            _drawQueues = new int[blendedList.Count];
+        }
+        for (var i = 0; i < blendedList.Count; i++)
+        {
+            var gpu = blendedList[i];
+            var mat = pose.GetEffectiveMaterial(gpu.Plan.MaterialIndex);
+            _drawCenters[i] = Vector3.Transform(gpu.BindSpaceCenter, pose.WorldMatrices[gpu.NodeIndex]);
+            _drawQueues[i] = MaterialPlan.ResolveQueue(mat);
+        }
+        MaterialDrawOrder.SortBackToFront(
+            _drawCenters.AsSpan(0, blendedList.Count),
+            cameraEye,
+            _drawOrder.AsSpan(0, blendedList.Count),
+            _drawQueues.AsSpan(0, blendedList.Count));
+        for (var k = 0; k < blendedList.Count; k++)
+        {
+            var gpu = blendedList[_drawOrder[k]];
+            var mat = pose.GetEffectiveMaterial(gpu.Plan.MaterialIndex);
+            gl.DepthMask(MaterialPlan.WritesDepth(mat) ? 1 : 0);
+            DrawToonPrimitive(gl, pose, style, gpu, mat, elapsedSeconds);
         }
     }
 
@@ -644,22 +743,21 @@ internal sealed unsafe class GlAvatarRenderer : IDisposable
         if ((uint)textureIndex < (uint)flags.Length) flags[textureIndex] = true;
     }
 
-    private void DrawToonPrimitive(GlInterface gl, AvatarPose pose, ToonShaderStyle style, GpuPrimitive gpu)
+    private void DrawToonPrimitive(GlInterface gl, AvatarPose pose, ToonShaderStyle style, GpuPrimitive gpu, VrmMaterial mat, float elapsedSeconds)
     {
-        if (gpu.Plan.DoubleSided || gpu.Material.CullMode == 0)
+        if (mat.DoubleSided || mat.CullMode == 0)
         {
             gl.Disable(GlProcTable.GL_CULL_FACE);
         }
         else
         {
             gl.Enable(GlProcTable.GL_CULL_FACE);
-            _procs.CullFace(gpu.Material.CullMode == 1 ? GlProcTable.GL_FRONT : GlProcTable.GL_BACK);
+            _procs.CullFace(mat.CullMode == 1 ? GlProcTable.GL_FRONT : GlProcTable.GL_BACK);
         }
 
         BindSkinOrModel(gl, pose, gpu, _toonLoc.Model, _toonLoc.UseSkinning, _toonLoc.Bones);
-        var mat = gpu.Material;
         var colors = pose.GetMaterial(gpu.Plan.MaterialIndex, mat);
-        var st = colors.TextureTransform;
+        var st = ComputeAnimatedUvST(colors.TextureTransform, mat, elapsedSeconds);
         _procs.Uniform4f(_toonUv, st.X, st.Y, st.Z, st.W);
         _procs.Uniform4f(_toonLoc.BaseColor, colors.BaseColorFactor.X, colors.BaseColorFactor.Y, colors.BaseColorFactor.Z, colors.BaseColorFactor.W);
         _procs.Uniform3f(_toonLoc.ShadeColor, colors.ShadeColorFactor.X, colors.ShadeColorFactor.Y, colors.ShadeColorFactor.Z);

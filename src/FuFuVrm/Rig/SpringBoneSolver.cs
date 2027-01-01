@@ -9,9 +9,31 @@ namespace FuFuVrm;
 /// limits (Cone, Hinge, Spherical), center-node inertia isolation, runtime lossyScale handling,
 /// writeback toggle, NaN isolation, and explicit reset on teleports.
 /// </summary>
+/// <summary>Runtime per-chain SpringBone override (for interactive viewer tuning without mutating VrmDocument).</summary>
+public readonly record struct SpringChainOverride(
+    bool Enabled,
+    float Stiffness,
+    float GravityPower,
+    float DragForce,
+    float HitRadius)
+{
+    public static SpringChainOverride FromChain(VrmSpringBoneChain chain) =>
+        new(true, chain.Stiffness, chain.GravityPower, chain.DragForce, chain.HitRadius);
+}
+
+/// <summary>World-space live SpringBone segment snapshot for 3D debug gizmos.</summary>
+public readonly record struct SpringLinkDebugSegment(
+    int ChainIndex,
+    int HeadNode,
+    int TailNode,
+    Vector3 HeadWorld,
+    Vector3 TailWorld,
+    float HitRadius);
+
 public sealed class SpringBoneSolver
 {
     private readonly List<ChainState> _chains = [];
+    private readonly Dictionary<int, SpringChainOverride> _chainOverrides = [];
 
     private sealed class LinkState
     {
@@ -45,6 +67,45 @@ public sealed class SpringBoneSolver
 
     /// <summary>Scales spring forces and lengths with live world lossyScale (matches UniVRM SupportsScalingAtRuntime).</summary>
     public bool SupportsScalingAtRuntime { get; set; } = true;
+
+    public void SetChainOverride(int chainIndex, SpringChainOverride? value)
+    {
+        if (value is null) _chainOverrides.Remove(chainIndex);
+        else _chainOverrides[chainIndex] = value.Value;
+    }
+
+    public SpringChainOverride? GetChainOverride(int chainIndex) =>
+        _chainOverrides.TryGetValue(chainIndex, out var ov) ? ov : null;
+
+    public void ClearChainOverrides() => _chainOverrides.Clear();
+
+    /// <summary>
+    /// Reconstructs internal spring chain buffers from the document and current pose while keeping
+    /// active runtime chain overrides (matches UniVRM <c>ReconstructSpringBone</c>).
+    /// </summary>
+    public void Reconstruct(AvatarPose pose)
+    {
+        ArgumentNullException.ThrowIfNull(pose);
+        Initialize(pose);
+        Reset(pose);
+    }
+
+    /// <summary>Returns live world-space head→tail segments of all chains for debug visualization.</summary>
+    public List<SpringLinkDebugSegment> GetDebugSegments(AvatarPose pose)
+    {
+        var result = new List<SpringLinkDebugSegment>();
+        for (var c = 0; c < _chains.Count; c++)
+        {
+            var ov = GetChainOverride(c);
+            foreach (var link in _chains[c].Links)
+            {
+                var head = pose.GetNodeWorldPosition(link.NodeIndex);
+                var radius = ov?.HitRadius ?? link.Settings.HitRadius;
+                result.Add(new SpringLinkDebugSegment(c, link.NodeIndex, link.TailNodeIndex, head, link.CurrentTail, radius));
+            }
+        }
+        return result;
+    }
 
     public void Initialize(AvatarPose pose)
     {
@@ -142,8 +203,11 @@ public sealed class SpringBoneSolver
         var nodes = pose.Document.Nodes;
         var colliders = pose.Document.Colliders;
 
-        foreach (var chain in _chains)
+        for (var chainIndex = 0; chainIndex < _chains.Count; chainIndex++)
         {
+            var chain = _chains[chainIndex];
+            var chainOverride = GetChainOverride(chainIndex);
+            if (chainOverride is { Enabled: false }) continue;
             var spec = chain.Spec;
             var centered = (uint)spec.CenterNodeIndex < nodes.Count;
             var delta = Matrix4x4.Identity;
@@ -172,11 +236,11 @@ public sealed class SpringBoneSolver
                 }
 
                 var joint = link.Settings;
-                var drag = Math.Clamp(float.IsFinite(joint.DragForce) ? joint.DragForce : 0.4f, 0f, 1f);
-                var stiffness = MathF.Max(float.IsFinite(joint.Stiffness) ? joint.Stiffness : 0f, 0f);
-                var gravityPower = float.IsFinite(joint.GravityPower) ? joint.GravityPower : 0f;
+                var drag = Math.Clamp(float.IsFinite(chainOverride?.DragForce ?? joint.DragForce) ? (chainOverride?.DragForce ?? joint.DragForce) : 0.4f, 0f, 1f);
+                var stiffness = MathF.Max(float.IsFinite(chainOverride?.Stiffness ?? joint.Stiffness) ? (chainOverride?.Stiffness ?? joint.Stiffness) : 0f, 0f);
+                var gravityPower = float.IsFinite(chainOverride?.GravityPower ?? joint.GravityPower) ? (chainOverride?.GravityPower ?? joint.GravityPower) : 0f;
                 var gravityDir = VrmMath.IsFinite(joint.GravityDirection) ? joint.GravityDirection : -Vector3.UnitY;
-                var hitRadius = MathF.Max(float.IsFinite(joint.HitRadius) ? joint.HitRadius : 0f, 0f);
+                var hitRadius = MathF.Max(float.IsFinite(chainOverride?.HitRadius ?? joint.HitRadius) ? (chainOverride?.HitRadius ?? joint.HitRadius) : 0f, 0f);
 
                 var parentIdx = nodes[link.NodeIndex].ParentIndex;
                 var parentWorld = parentIdx >= 0 ? pose.WorldMatrices[parentIdx] : pose.RootTransform;

@@ -52,6 +52,24 @@ public sealed record VrmMetadata(
     VrmSpecVersion SpecVersion)
 {
     public int ThumbnailImageIndex { get; init; } = -1;
+    public IReadOnlyList<string> Authors { get; init; } = [];
+    public string CopyrightInformation { get; init; } = string.Empty;
+    public string ContactInformation { get; init; } = string.Empty;
+    public IReadOnlyList<string> References { get; init; } = [];
+    public string ThirdPartyLicenses { get; init; } = string.Empty;
+    public string AvatarPermission { get; init; } = string.Empty;
+    public string AllowExcessivelyViolentUsage { get; init; } = string.Empty;
+    public string AllowExcessivelySexualUsage { get; init; } = string.Empty;
+    public string CommercialUsage { get; init; } = string.Empty;
+    public string AllowPoliticalOrReligiousUsage { get; init; } = string.Empty;
+    public string AllowAntisocialOrHateUsage { get; init; } = string.Empty;
+    public string CreditNotation { get; init; } = string.Empty;
+    public string AllowRedistribution { get; init; } = string.Empty;
+    public string Modification { get; init; } = string.Empty;
+    public string LicenseUrl { get; init; } = string.Empty;
+    public string OtherLicenseUrl { get; init; } = string.Empty;
+    public string OtherPermissionUrl { get; init; } = string.Empty;
+    public string RawLicenseName { get; init; } = string.Empty;
 }
 
 public readonly record struct VrmTextureSampler(

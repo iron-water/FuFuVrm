@@ -188,6 +188,79 @@ public sealed class StageCamera
         return true;
     }
 
+    /// <summary>
+    /// Pans both Eye and Target in the camera's local right/up plane (matches UniVRM VRM10RokuroCamera middle-drag grab).
+    /// </summary>
+    public bool Pan(float deltaRightNormalized, float deltaUpNormalized)
+    {
+        if (!float.IsFinite(deltaRightNormalized) || !float.IsFinite(deltaUpNormalized)) return false;
+        if (MathF.Abs(deltaRightNormalized) < 1e-6f && MathF.Abs(deltaUpNormalized) < 1e-6f) return false;
+        var dist = DistanceToTarget;
+        if (dist <= Epsilon) return false;
+        var forward = VrmMath.SafeNormalize(Target - Eye, -Vector3.UnitZ);
+        var right = VrmMath.SafeNormalize(Vector3.Cross(forward, Up), Vector3.UnitX);
+        var camUp = VrmMath.SafeNormalize(Vector3.Cross(right, forward), Vector3.UnitY);
+        var shift = (right * deltaRightNormalized + camUp * deltaUpNormalized) * dist;
+        if (!IsFinite(shift)) return false;
+        Eye += shift;
+        Target += shift;
+        return true;
+    }
+
+    /// <summary>
+    /// Builds a face-tracking camera positioned in front of the avatar's Head bone (matches VRM10Viewer FaceCameraTarget).
+    /// </summary>
+    public static StageCamera CreateFaceCamera(AvatarPose pose)
+    {
+        ArgumentNullException.ThrowIfNull(pose);
+        var cam = new StageCamera { FieldOfViewDegrees = 26f, NearPlane = 0.04f, FarPlane = 12f };
+        if (pose.Document.TryGetHumanoidNode(HumanoidBone.Head, out var headIdx) &&
+            (uint)headIdx < (uint)pose.WorldMatrices.Length)
+        {
+            var headWorld = pose.WorldMatrices[headIdx];
+            var headPos = VrmMath.ExtractTranslation(headWorld);
+            var headRot = VrmMath.ExtractRotation(headWorld);
+            var restWorld = pose.GetRestWorldRotation(headIdx);
+            var deltaRot = VrmMath.SafeNormalize(headRot * Quaternion.Inverse(restWorld));
+            var forwardAxis = pose.Document.Metadata.SpecVersion == VrmSpecVersion.Vrm0 ? -Vector3.UnitZ : Vector3.UnitZ;
+            var rootRot = Quaternion.CreateFromAxisAngle(Vector3.UnitY, pose.RootYawRadians);
+            var headFwd = VrmMath.SafeNormalize(Vector3.Transform(forwardAxis, deltaRot * rootRot), Vector3.UnitZ);
+            var headUp = VrmMath.SafeNormalize(Vector3.Transform(Vector3.UnitY, deltaRot * rootRot), Vector3.UnitY);
+            var target = headPos + headUp * (0.06f * pose.RootScale);
+            var eye = target + headFwd * (0.62f * pose.RootScale);
+            cam.SetView(eye, target);
+        }
+        return cam;
+    }
+
+    /// <summary>
+    /// Builds a first-person POV camera anchored at the VRM FirstPerson bone + offset (matches VRM10FirstPersonSample).
+    /// </summary>
+    public static StageCamera CreateFirstPersonCamera(AvatarPose pose)
+    {
+        ArgumentNullException.ThrowIfNull(pose);
+        var cam = new StageCamera { FieldOfViewDegrees = 62f, NearPlane = 0.03f, FarPlane = 40f };
+        var doc = pose.Document;
+        var anchorIdx = doc.FirstPersonBoneIndex >= 0
+            ? doc.FirstPersonBoneIndex
+            : (doc.TryGetHumanoidNode(HumanoidBone.Head, out var h) ? h : -1);
+        if ((uint)anchorIdx < (uint)pose.WorldMatrices.Length)
+        {
+            var world = pose.WorldMatrices[anchorIdx];
+            var offset = doc.FirstPersonBoneOffset != Vector3.Zero ? doc.FirstPersonBoneOffset : doc.LookAt.OffsetFromHeadBone;
+            if (offset == Vector3.Zero) offset = new Vector3(0f, 0.06f, 0f);
+            var eye = Vector3.Transform(offset, world);
+            var headRot = VrmMath.ExtractRotation(world);
+            var restWorld = pose.GetRestWorldRotation(anchorIdx);
+            var deltaRot = VrmMath.SafeNormalize(headRot * Quaternion.Inverse(restWorld));
+            var forwardAxis = doc.Metadata.SpecVersion == VrmSpecVersion.Vrm0 ? -Vector3.UnitZ : Vector3.UnitZ;
+            var rootRot = Quaternion.CreateFromAxisAngle(Vector3.UnitY, pose.RootYawRadians);
+            var fwd = VrmMath.SafeNormalize(Vector3.Transform(forwardAxis, deltaRot * rootRot), Vector3.UnitZ);
+            cam.SetView(eye, eye + fwd * 2.0f);
+        }
+        return cam;
+    }
+
     /// <summary>Restores the last captured home view (auto-frame or explicit SetView).</summary>
     public bool ResetView()
     {

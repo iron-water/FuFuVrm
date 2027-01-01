@@ -15,15 +15,26 @@ public sealed class ExpressionController
     private readonly HashSet<string> _allKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _removeKeys = [];
 
+    private static readonly string[] AutoEmotionOrder = ["happy", "angry", "sad", "relaxed", "surprised"];
+    private static readonly string[] AutoVowelOrder = ["aa", "ih", "ou", "ee", "oh"];
+
     private CharacterMood _baseMood = CharacterMood.Neutral;
     private CharacterMood? _transientMood;
     private float _transientRemaining;
     private float _elapsed;
+    private float _autoEmotionClock;
+    private float _autoLipSyncClock;
     private float _nextBlinkIn = 2.9f;
     private float _blinkTimer = -1f;
     private float _blendSharpness = 12f;
 
     public bool EnableAutoBlink { get; set; } = true;
+
+    /// <summary>Cycles Happy/Angry/Sad/Relaxed/Surprised automatically (aligned with UniVRM VRM10AutoExpression).</summary>
+    public bool EnableAutoEmotions { get; set; }
+
+    /// <summary>Cycles Aa/Ih/Ou/Ee/Oh vowels automatically (aligned with UniVRM VRM10AIUEO).</summary>
+    public bool EnableAutoLipSync { get; set; }
     public float BlendSharpness
     {
         get => _blendSharpness;
@@ -109,6 +120,30 @@ public sealed class ExpressionController
 
         foreach (var (name, w) in _manualOverrides)
             targets[ResolveAlias(name)] = w;
+
+        if (EnableAutoEmotions)
+        {
+            _autoEmotionClock += deltaSeconds;
+            var (key, w) = EvaluateCycle(AutoEmotionOrder, _autoEmotionClock, rampSeconds: 0.65f, holdSeconds: 0.65f, pauseSeconds: 0.45f);
+            if (w > 1e-4f)
+            {
+                var rk = ResolveAlias(key);
+                targets[rk] = MathF.Max(targets.GetValueOrDefault(rk), w);
+            }
+        }
+        else _autoEmotionClock = 0f;
+
+        if (EnableAutoLipSync)
+        {
+            _autoLipSyncClock += deltaSeconds;
+            var (key, w) = EvaluateCycle(AutoVowelOrder, _autoLipSyncClock, rampSeconds: 0.22f, holdSeconds: 0.35f, pauseSeconds: 0.25f);
+            if (w > 1e-4f)
+            {
+                var rk = ResolveAlias(key);
+                targets[rk] = MathF.Max(targets.GetValueOrDefault(rk), w);
+            }
+        }
+        else _autoLipSyncClock = 0f;
 
         // Auto blink (suppressed during Sleepy so eyelids stay relaxed/half-closed).
         if (!float.IsFinite(_nextBlinkIn)) _nextBlinkIn = 2.9f;
@@ -233,5 +268,26 @@ public sealed class ExpressionController
         var phase = _blinkTimer / blinkDuration;
         if (!float.IsFinite(phase)) return 0f;
         return Math.Clamp(phase < 0.45f ? phase / 0.45f : (1f - phase) / 0.55f, 0f, 1f);
+    }
+
+    private static (string Key, float Weight) EvaluateCycle(
+        string[] keys,
+        float clock,
+        float rampSeconds,
+        float holdSeconds,
+        float pauseSeconds)
+    {
+        var slot = rampSeconds * 2f + holdSeconds + pauseSeconds;
+        var total = slot * keys.Length;
+        var t = clock % total;
+        if (t < 0f) t += total;
+        var index = Math.Clamp((int)(t / slot), 0, keys.Length - 1);
+        var local = t - index * slot;
+        float weight;
+        if (local < rampSeconds) weight = local / rampSeconds;
+        else if (local < rampSeconds + holdSeconds) weight = 1f;
+        else if (local < rampSeconds * 2f + holdSeconds) weight = 1f - (local - rampSeconds - holdSeconds) / rampSeconds;
+        else weight = 0f;
+        return (keys[index], Math.Clamp(weight, 0f, 1f));
     }
 }

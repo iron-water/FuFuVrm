@@ -1,4 +1,5 @@
 using System.Numerics;
+using FuFuVrm.SpringBone;
 
 namespace FuFuVrm;
 
@@ -38,11 +39,43 @@ public sealed class AvatarRuntime
     public ArmReachState LeftArmReach { get; }
     public ArmReachState RightArmReach { get; }
     public LocomotionController Locomotion { get; } = new();
+    public ClothGridSolver Cloth { get; } = new();
+    public Dictionary<HumanoidBone, Vector3> ManualBoneEulerDegrees { get; } = [];
     internal AvatarDrive? Drive { get; set; }
 
     public VrmAnimationClip? ActiveClip { get; private set; }
     public bool LoopActiveClip { get; set; } = true;
     public float ClipPlaybackSpeed { get; set { if (float.IsFinite(value)) field = value; } } = 1f;
+
+    /// <summary>When true, holds the skeleton in exact rest T-Pose (skipping clips, breathing, and locomotion).</summary>
+    public bool ForceTPose { get; set; }
+
+    public float ClipTimeSeconds => _motionMixer?.ActiveBaseClip is not null ? _motionMixer.BaseTimeSeconds : _clipTime;
+    public float ClipDurationSeconds => _motionMixer?.ActiveBaseClip?.Duration ?? ActiveClip?.Duration ?? 0f;
+
+    /// <summary>Seeks the currently playing clip (mixer base or direct clip) and immediately evaluates the pose.</summary>
+    public void SeekClip(float seconds)
+    {
+        if (!float.IsFinite(seconds)) return;
+        if (_motionMixer?.ActiveBaseClip is not null)
+        {
+            _motionMixer.SeekBase(seconds);
+            Pose.ResetToRestPose();
+            if (!ForceTPose) _motionMixer.StepAndApply(Pose, 0f);
+            ApplyManualBoneRotations();
+            Pose.EvaluateWorldMatrices();
+            Pose.ResolveMorphWeights();
+        }
+        else if (ActiveClip is not null)
+        {
+            _clipTime = ActiveClip.Duration > 0f ? Math.Clamp(seconds, 0f, ActiveClip.Duration) : 0f;
+            Pose.ResetToRestPose();
+            if (!ForceTPose) AnimationSampler.SampleInto(Pose, ActiveClip, _clipTime, LoopActiveClip, blendWeight: 1f);
+            ApplyManualBoneRotations();
+            Pose.EvaluateWorldMatrices();
+            Pose.ResolveMorphWeights();
+        }
+    }
 
     /// <summary>Optional ambient wind applied to SpringBone chains (hair, ribbon, tie).</summary>
     public Vector3 AmbientWind { get; set { if (VrmMath.IsFinite(value)) field = value; } } = new(0.65f, 0.12f, -0.25f);
@@ -133,37 +166,42 @@ public sealed class AvatarRuntime
 
         // 2. Start from rest pose and layer animation mixer (or direct single clip).
         Pose.ResetToRestPose();
-        if (_motionMixer is not null)
+        if (!ForceTPose)
         {
-            _motionMixer.StepAndApply(Pose, dt);
-        }
-        else if (ActiveClip is not null)
-        {
-            _clipTime += dt * ClipPlaybackSpeed;
-            AnimationSampler.SampleInto(Pose, ActiveClip, _clipTime, LoopActiveClip, blendWeight: 1f);
+            if (_motionMixer is not null)
+            {
+                _motionMixer.StepAndApply(Pose, dt);
+            }
+            else if (ActiveClip is not null)
+            {
+                _clipTime += dt * ClipPlaybackSpeed;
+                AnimationSampler.SampleInto(Pose, ActiveClip, _clipTime, LoopActiveClip, blendWeight: 1f);
+            }
+
+            // 3. Subtle alive breathing on Spine/Chest + gentle arm relaxation (non-choreographic baseline).
+            if (EnableSubtleBreathing)
+            {
+                var breath = MathF.Sin(_elapsed * 2.1f);
+                if (Document.TryGetHumanoidNode(HumanoidBone.Chest, out var chestIdx))
+                {
+                    Pose.LocalRotations[chestIdx] = VrmMath.SafeNormalize(
+                        Pose.LocalRotations[chestIdx] * Quaternion.CreateFromAxisAngle(Vector3.UnitX, breath * 0.018f));
+                }
+                // The everyday catalog anchors both feet; breathe through the chest, not the world root.
+                if (_motionMixer?.BaseAction is null && Document.TryGetHumanoidNode(HumanoidBone.Hips, out var hipsIdx))
+                {
+                    var parentRot = Pose.GetRestParentWorldRotation(hipsIdx);
+                    Pose.LocalTranslations[hipsIdx] += Vector3.Transform(new Vector3(0f, breath * 0.005f, 0f), Quaternion.Inverse(parentRot));
+                }
+            }
         }
 
-        // 3. Subtle alive breathing on Spine/Chest + gentle arm relaxation (non-choreographic baseline).
-        if (EnableSubtleBreathing)
-        {
-            var breath = MathF.Sin(_elapsed * 2.1f);
-            if (Document.TryGetHumanoidNode(HumanoidBone.Chest, out var chestIdx))
-            {
-                Pose.LocalRotations[chestIdx] = VrmMath.SafeNormalize(
-                    Pose.LocalRotations[chestIdx] * Quaternion.CreateFromAxisAngle(Vector3.UnitX, breath * 0.018f));
-            }
-            // The everyday catalog anchors both feet; breathe through the chest, not the world root.
-            if (_motionMixer?.BaseAction is null && Document.TryGetHumanoidNode(HumanoidBone.Hips, out var hipsIdx))
-            {
-                var parentRot = Pose.GetRestParentWorldRotation(hipsIdx);
-                Pose.LocalTranslations[hipsIdx] += Vector3.Transform(new Vector3(0f, breath * 0.005f, 0f), Quaternion.Inverse(parentRot));
-            }
-        }
+        ApplyManualBoneRotations();
 
         Drive?.BeginStep(dt);
         if (_motionMixer?.BaseAction == CharacterAction.Sit && Locomotion.IsEngaged) Locomotion.Stop();
-        var walking = Locomotion.IsEnabled;
-        Locomotion.StepAndApply(Pose, dt);
+        var walking = !ForceTPose && Locomotion.IsEnabled;
+        if (!ForceTPose) Locomotion.StepAndApply(Pose, dt);
         if (walking)
         {
             // Transfer the final heading back to the ordinary turn controller without snapping.
@@ -201,22 +239,39 @@ public sealed class AvatarRuntime
             Pose.EvaluateWorldMatrices();
 
         // 7. SpringBone Verlet physics with oscillating breeze, steady external force, movement drag, and decaying impulses.
+        var windPulse = new Vector3(
+            AmbientWind.X * (0.75f + 0.45f * MathF.Sin(_elapsed * 1.9f)),
+            AmbientWind.Y * MathF.Cos(_elapsed * 1.3f),
+            AmbientWind.Z * (0.8f + 0.35f * MathF.Sin(_elapsed * 2.4f + 1.1f)));
+        var totalForce = windPulse + ConstantExternalForce - ExternalVelocity * 2.2f + _transientImpulse;
         if (EnableSpringBones)
         {
-            var windPulse = new Vector3(
-                AmbientWind.X * (0.75f + 0.45f * MathF.Sin(_elapsed * 1.9f)),
-                AmbientWind.Y * MathF.Cos(_elapsed * 1.3f),
-                AmbientWind.Z * (0.8f + 0.35f * MathF.Sin(_elapsed * 2.4f + 1.1f)));
-            var totalForce = windPulse + ConstantExternalForce - ExternalVelocity * 2.2f + _transientImpulse;
             SpringBones.Step(Pose, dt, totalForce);
             if (SpringBones.ChainCount > 0 && Document.NodeConstraints.Count > 0)
                 Pose.EvaluateWorldMatrices();
         }
+        if (Cloth.Enabled)
+            Cloth.Step(Pose, dt, totalForce);
         _transientImpulse *= MathF.Exp(-8.5f * dt);
         if (_transientImpulse.LengthSquared() < 1e-4f) _transientImpulse = Vector3.Zero;
 
         // 8. Resolve morph and material outputs from the combined expression channels.
         Pose.ResolveMorphWeights();
+    }
+
+    private void ApplyManualBoneRotations()
+    {
+        if (ManualBoneEulerDegrees.Count == 0) return;
+        foreach (var (bone, euler) in ManualBoneEulerDegrees)
+        {
+            if (euler == Vector3.Zero || !VrmMath.IsFinite(euler)) continue;
+            if (!Document.TryGetHumanoidNode(bone, out var idx) || (uint)idx >= (uint)Pose.LocalRotations.Length) continue;
+            var q = Quaternion.CreateFromYawPitchRoll(
+                euler.Y * VrmMath.DegToRad,
+                euler.X * VrmMath.DegToRad,
+                euler.Z * VrmMath.DegToRad);
+            Pose.LocalRotations[idx] = VrmMath.SafeNormalize(Pose.LocalRotations[idx] * q);
+        }
     }
 
     private void UpdateAutoBlink(float dt)

@@ -35,9 +35,9 @@ internal static class Showcase
         {
             switch (Path.GetExtension(path).ToLowerInvariant())
             {
-                case ".vrm" or ".glb" or ".json" when model is null: model = Path.GetFullPath(path); break;
-                case ".vrma" when motion is null: motion = Path.GetFullPath(path); break;
-                default: throw new InvalidDataException("请选择一个角色（VRM、GLB 或 JSON），可同时附带一个 VRMA 动作。");
+                case ".vrm" or ".glb" or ".gltf" or ".zip" or ".json" when model is null: model = Path.GetFullPath(path); break;
+                case ".vrma" or ".bvh" when motion is null: motion = Path.GetFullPath(path); break;
+                default: throw new InvalidDataException("请选择一个角色（VRM、GLB、glTF、ZIP 或 JSON），可同时附带一个 VRMA / BVH 动作。");
             }
         }
         if (model is null && motion is null) throw new InvalidDataException("未找到可读取的本地文件。");
@@ -66,6 +66,14 @@ internal static class Showcase
 
     internal static Motion LoadMotion(string path, VrmDocument target)
     {
+        if (Path.GetExtension(path).Equals(".bvh", StringComparison.OrdinalIgnoreCase))
+        {
+            var bvhClip = BvhLoader.LoadFromFile(path);
+            if (bvhClip.Channels.Count == 0)
+                throw new InvalidDataException("此 BVH 文件没有可映射的人形骨骼动作轨道。");
+            return new Motion(Path.GetFileNameWithoutExtension(path) + " (BVH)", bvhClip);
+        }
+
         var clips = VrmLoader.LoadAnimationsFromFile(path);
         // A renamed GLB must not silently bind its raw node indices to the displayed character.
         var clip = clips.FirstOrDefault(c => c.IsVrma && c.Channels.Any(ch => ch.Kind switch

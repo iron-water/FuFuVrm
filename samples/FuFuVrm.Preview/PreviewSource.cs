@@ -72,7 +72,7 @@ internal sealed record PreviewSource(string? VrmPath, string? ManifestPath, bool
                 var bytes = File.ReadAllBytes(vrmFull);
                 var sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
                 modelSha = sha;
-                var document = VrmLoader.LoadFromBytes(bytes);
+                var document = VrmLoader.LoadFromFile(vrmFull);
                 EnsureRenderable(document);
                 var loaded = new CharacterController(document);
                 assetReport = new ViewLoadReport(
@@ -84,7 +84,7 @@ internal sealed record PreviewSource(string? VrmPath, string? ManifestPath, bool
                     vrmFull,
                     sha,
                     LooksLikePlaceholder(document),
-                    "Loaded VRM/GLB file.",
+                    "Loaded VRM/GLB/ZIP file.",
                     Array.Empty<string>());
                 controller = loaded;
                 return true;

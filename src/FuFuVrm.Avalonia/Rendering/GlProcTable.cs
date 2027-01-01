@@ -19,6 +19,7 @@ internal sealed class GlProcTable
     public const int GL_DEPTH_TEST = 0x0B71;
     public const int GL_CULL_FACE = 0x0B44;
     public const int GL_BLEND = 0x0BE2;
+    public const int GL_SCISSOR_TEST = 0x0C11;
     public const int GL_FRONT = 0x0404;
     public const int GL_BACK = 0x0405;
     public const int GL_CCW = 0x0901;
@@ -88,6 +89,9 @@ internal sealed class GlProcTable
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate void GlGetIntegervDelegate(int pname, out int data);
 
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void GlScissorDelegate(int x, int y, int width, int height);
+
     private readonly GlCullFaceDelegate? _cullFace;
     private readonly GlFrontFaceDelegate? _frontFace;
     private readonly GlBlendFuncSeparateDelegate? _blendFuncSeparate;
@@ -99,6 +103,7 @@ internal sealed class GlProcTable
     private readonly GlPixelStoreiDelegate? _pixelStorei;
     private readonly GlGetErrorDelegate? _getError;
     private readonly GlGetIntegervDelegate? _getIntegerv;
+    private readonly GlScissorDelegate? _scissor;
 
     public GlProcTable(GlInterface gl)
     {
@@ -114,6 +119,7 @@ internal sealed class GlProcTable
         _pixelStorei = Load<GlPixelStoreiDelegate>(gl, "glPixelStorei");
         _getError = Load<GlGetErrorDelegate>(gl, "glGetError");
         _getIntegerv = Load<GlGetIntegervDelegate>(gl, "glGetIntegerv");
+        _scissor = Load<GlScissorDelegate>(gl, "glScissor");
     }
 
     public GlInterface Gl { get; }
@@ -158,6 +164,8 @@ internal sealed class GlProcTable
         _bufferSubData?.Invoke(target, offset, size, data);
     public void GenerateMipmap(int target) => _generateMipmap?.Invoke(target);
     public void PixelStorei(int pname, int param) => _pixelStorei?.Invoke(pname, param);
+    public bool HasScissor => _scissor is not null;
+    public void Scissor(int x, int y, int width, int height) => _scissor?.Invoke(x, y, width, height);
     public int GetError() => _getError?.Invoke() ?? 0;
     public int GetInteger(int pname, int fallback = 0)
     {

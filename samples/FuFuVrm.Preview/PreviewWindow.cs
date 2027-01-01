@@ -55,7 +55,11 @@ internal sealed partial class PreviewWindow : Window
     private Motion[] _choices = [];
     private Motion? _external;
     private Motion _current = Showcase.Original;
-    private bool _busy, _closed, _presenting, _playing = true;
+    private bool _busy, _closed, _presenting, _chromeHidden, _playing = true;
+    private CancellationTokenSource? _loadCts;
+    private VrmDocument? _originalDocumentBeforeMeshUtility;
+    private ViewLoadReport? _originalReportBeforeMeshUtility;
+    private int _stageBackdropMode;
     private WindowState _previousWindowState;
     private long _lastOrbit;
 
@@ -157,7 +161,7 @@ internal sealed partial class PreviewWindow : Window
         {
             var compact = ClientSize.Width < 660;
             _header.Margin = compact ? new(12, 10, 12, 4) : new(24, 16, 24, 4);
-            _inspector.Width = compact ? Math.Max(260, ClientSize.Width - 28) : 348;
+            _inspector.Width = compact ? Math.Max(280, ClientSize.Width - 28) : 408;
             _selection.Width = compact ? 54 : 88;
             _motion.Padding = compact ? new(3, 0) : new(10, 0);
             leftDivider.IsVisible = rightDivider.IsVisible = !compact;
@@ -198,7 +202,16 @@ internal sealed partial class PreviewWindow : Window
             if (!_busy && e.DataTransfer.TryGetFiles() is { } files)
                 await OpenFilesAsync(files.Select(item => item.TryGetLocalPath() ?? "").ToArray());
         });
-        Closed += (_, _) => { _closed = true; _hideToast.Stop(); _orbit.Stop(); _readback.Stop(); DisposeThumbnail(); };
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            _loadCts?.Cancel();
+            _loadCts?.Dispose();
+            _hideToast.Stop();
+            _orbit.Stop();
+            _readback.Stop();
+            DisposeInspectorBitmaps();
+        };
         // Keep the demo out of the first rendered frame when a local default is available.
         var startup = model ?? _settings.DefaultAvatar;
         _view.IsVisible = startup is null;
@@ -225,17 +238,25 @@ internal sealed partial class PreviewWindow : Window
     {
         if (_busy) return;
         if (!StorageProvider.CanOpen) { Notify("文件选择器不可用，请将本地文件拖入窗口。", true); return; }
-        var kind = animation ? new FilePickerFileType("VRM 动作") { Patterns = ["*.vrma"] }
-            : new FilePickerFileType("角色文件") { Patterns = ["*.vrm", "*.glb", "*.json"] };
+        var kind = animation
+            ? new FilePickerFileType("VRM / BVH 动作") { Patterns = ["*.vrma", "*.bvh"] }
+            : new FilePickerFileType("角色文件") { Patterns = ["*.vrm", "*.glb", "*.gltf", "*.zip", "*.json"] };
         try
         {
             var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = animation ? "打开动作" : "打开角色", AllowMultiple = false, FileTypeFilter = [kind]
+                Title = animation ? "打开动作 (VRMA / BVH)" : "打开角色 (VRM / GLB / glTF / ZIP)", AllowMultiple = false, FileTypeFilter = [kind]
             });
             if (files.Count > 0 && !_closed) await OpenFilesAsync([files[0].TryGetLocalPath() ?? ""]);
         }
         catch (Exception) { if (!_closed) Notify("无法使用文件选择器，请将本地文件拖入窗口。", true); }
+    }
+
+    private void CancelPendingLoad()
+    {
+        if (!_busy) return;
+        _loadCts?.Cancel();
+        Notify("已取消加载。", seconds: 2);
     }
 
     private async Task OpenFilesAsync(string[] paths, CharacterAction? action = null)
@@ -244,26 +265,42 @@ internal sealed partial class PreviewWindow : Window
         HideActions();
         _busy = true;
         _open.IsEnabled = _motion.IsEnabled = false;
+        _loadCts?.Dispose();
+        _loadCts = new CancellationTokenSource();
+        var ct = _loadCts.Token;
         try
         {
             var (model, motion) = Showcase.SelectFiles(paths);
             var currentDocument = _view.Runtime.Document;
-            Notify(model is null ? "正在读取动作…" : "正在读取角色…");
+            Notify(model is null ? "正在读取动作…（Esc 可取消）" : "正在读取角色…（Esc 可取消）");
             // Parse a model and its optional clip together before committing either to the UI.
             var (character, report, clip) = await Task.Run(() =>
             {
+                ct.ThrowIfCancellationRequested();
                 var (candidate, asset) = model is null ? (null, null) : Showcase.LoadModel(model);
+                ct.ThrowIfCancellationRequested();
                 var loaded = motion is null ? null : Showcase.LoadMotion(motion, candidate?.Runtime.Document ?? currentDocument);
+                ct.ThrowIfCancellationRequested();
                 return (candidate, asset, loaded);
-            });
-            if (_closed) return;
+            }, ct);
+            if (_closed || ct.IsCancellationRequested) return;
             _toast.IsVisible = false;
             if (character is not null)
             {
+                _originalDocumentBeforeMeshUtility = null;
+                _originalReportBeforeMeshUtility = null;
                 _view.LoadController(character, report);
                 Present(clip, action);
             }
-            else if (clip is not null) Play(_external = clip);
+            else if (clip is not null)
+            {
+                Play(_external = clip);
+                if (_inspector.IsVisible) RebuildMotionTab();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!_closed) Notify("已取消加载。", seconds: 2);
         }
         catch (Exception ex)
         {
@@ -349,8 +386,35 @@ internal sealed partial class PreviewWindow : Window
         _view.RequestRedraw();
     }
 
-    private void UpdateBackdrop() => _backdrop.IsVisible = _framing == AvatarFramingMode.FullBody &&
+    private void UpdateBackdrop() => _backdrop.IsVisible = _stageBackdropMode == 0 && _framing == AvatarFramingMode.FullBody &&
         Math.Abs(_view.Camera.ZoomScale - 1f) < .01f && Math.Abs(_view.Camera.OrbitPitchDegrees) < 3f;
+
+    private void ApplyStageBackdropMode(int mode)
+    {
+        _stageBackdropMode = Math.Clamp(mode, 0, 4);
+        _stage.Background = _stageBackdropMode switch
+        {
+            1 => Brush.Parse("#0F141F"),
+            2 => Brush.Parse("#00B140"),
+            3 => Brush.Parse("#2E323C"),
+            4 => Brush.Parse("#F5F6F8"),
+            _ => Brushes.Transparent
+        };
+        UpdateBackdrop();
+    }
+
+    private void ToggleAllChrome()
+    {
+        _chromeHidden = !_chromeHidden;
+        _header.IsVisible = !_chromeHidden && !_presenting;
+        _dock.IsVisible = !_chromeHidden && !_presenting;
+        if (_chromeHidden)
+        {
+            HideActions();
+            _inspector.IsVisible = false;
+            Notify("已隐藏全部界面（按 Tab 恢复）", seconds: 1.6);
+        }
+    }
 
     private void Reset()
     {
@@ -483,12 +547,13 @@ internal sealed partial class PreviewWindow : Window
             details.Children.Add(button);
         }
         details.Children.Add(new Separator());
-        details.Children.Add(_style.Label("右键 / 中键拖动旋转，滚轮缩放", 13));
+        details.Children.Add(_style.Label("右键旋转 / 中键平移 / 滚轮缩放", 13));
         details.Children.Add(_style.Label("M 动作面板    ← / → 切换    P 重播", 13));
         details.Children.Add(_style.Label("L 单次或循环    Esc 退出全屏或回待机", 13));
         details.Children.Add(_style.Label("空格 播放或暂停     1 / 2 / 3 取景", 13));
         details.Children.Add(_style.Label("W / S 前后走    A / D 转向    R 复位", 13));
-        details.Children.Add(_style.Label("F2 调试面板    V 切换着色    Ctrl+M VRMA", 13));
+        details.Children.Add(_style.Label("F2 调试面板    Tab 隐藏全部 UI", 13));
+        details.Children.Add(_style.Label("V 切换着色    Ctrl+M VRMA / BVH", 13));
         details.Children.Add(_style.Label("F11 全屏展示    T 切换明暗", 13));
         flyout.ShowAt(_info);
     }
@@ -510,13 +575,20 @@ internal sealed partial class PreviewWindow : Window
             }
             return;
         }
+        if (_busy && e.Key == Key.Escape)
+        {
+            CancelPendingLoad();
+            e.Handled = true;
+            return;
+        }
         if (e.KeyModifiers != KeyModifiers.None || _choices.Length == 0) return;
         var runtime = _view.Runtime;
         var gait = runtime.Locomotion;
         var yaw = runtime.CurrentTurnYawDegrees;
         switch (e.Key)
         {
-            case Key.F2 when !_presenting: ToggleInspector(); break;
+            case Key.Tab when !_presenting: ToggleAllChrome(); break;
+            case Key.F2 when !_presenting && !_chromeHidden: ToggleInspector(); break;
             case Key.F11: TogglePresentation(); break;
             case Key.T: SetTheme(ActualThemeVariant == ThemeVariant.Dark ? ViewerTheme.Light : ViewerTheme.Dark); break;
             case Key.V: SetRenderStyle((_renderStyleIndex + 1) % RenderStyles.Length); break;

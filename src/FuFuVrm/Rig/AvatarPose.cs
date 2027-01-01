@@ -1,6 +1,18 @@
 using System.Numerics;
+using FuFuVrm.Spec;
 
 namespace FuFuVrm;
+
+/// <summary>Runtime-editable expression rule override (mirrors UniVRM VRM10Viewer EmotionElement).</summary>
+public readonly record struct ExpressionRuleOverride(
+    bool IsBinary,
+    VrmExpressionOverride OverrideBlink,
+    VrmExpressionOverride OverrideLookAt,
+    VrmExpressionOverride OverrideMouth)
+{
+    public static ExpressionRuleOverride FromExpression(VrmExpression expr) =>
+        new(expr.IsBinary, expr.OverrideBlink, expr.OverrideLookAt, expr.OverrideMouth);
+}
 
 /// <summary>
 /// Mutable runtime pose of a <see cref="VrmDocument"/>: local node TRS, evaluated world matrices,
@@ -19,6 +31,9 @@ public sealed class AvatarPose
     private readonly Dictionary<int, float[]> _animationMorphWeights = new();
     private readonly float[][] _meshMorphWeights;
     private readonly VrmMaterialState[] _materials;
+    private readonly Dictionary<int, VrmMaterial> _materialOverrides = [];
+    private readonly Dictionary<string, ExpressionRuleOverride> _expressionRuleOverrides = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<int, VrmFirstPersonFlag> _firstPersonOverrides = [];
     private readonly Dictionary<string, float> _driveWeights = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, float> _effectiveWeights = new(StringComparer.OrdinalIgnoreCase);
     private float _lookAtOverrideFactor = 1f;
@@ -188,6 +203,57 @@ public sealed class AvatarPose
 
     public VrmMaterialState GetMaterial(int index, VrmMaterial fallback) =>
         (uint)index < _materials.Length ? _materials[index] : VrmMaterialState.Rest(fallback);
+
+    public VrmMaterial GetEffectiveMaterial(int index) =>
+        _materialOverrides.TryGetValue(index, out var overridden)
+            ? overridden
+            : ((uint)index < (uint)Document.Materials.Count ? Document.Materials[index] : new VrmMaterial { Name = "Fallback" });
+
+    public void SetMaterialOverride(int index, VrmMaterial? material)
+    {
+        if ((uint)index >= (uint)Document.Materials.Count) return;
+        if (material is null) _materialOverrides.Remove(index);
+        else _materialOverrides[index] = material;
+        ResolveMorphWeights();
+    }
+
+    public bool HasMaterialOverride(int index) => _materialOverrides.ContainsKey(index);
+    public void ClearMaterialOverrides() { _materialOverrides.Clear(); ResolveMorphWeights(); }
+
+    public ExpressionRuleOverride GetEffectiveExpressionRule(VrmExpression expr) =>
+        _expressionRuleOverrides.TryGetValue(expr.Name, out var rule)
+            ? rule
+            : ExpressionRuleOverride.FromExpression(expr);
+
+    public void SetExpressionRuleOverride(string expressionName, ExpressionRuleOverride? rule)
+    {
+        if (string.IsNullOrWhiteSpace(expressionName)) return;
+        if (rule is null) _expressionRuleOverrides.Remove(expressionName);
+        else _expressionRuleOverrides[expressionName] = rule.Value;
+        _lookAtOverrideFactor = ComputeLookAtOverrideFactor();
+    }
+
+    public void ClearExpressionRuleOverrides()
+    {
+        _expressionRuleOverrides.Clear();
+        _lookAtOverrideFactor = ComputeLookAtOverrideFactor();
+    }
+
+    public VrmFirstPersonFlag GetEffectiveFirstPersonFlag(int nodeIndex, VrmFirstPersonFlag authoredDefault = VrmFirstPersonFlag.Auto)
+    {
+        if (_firstPersonOverrides.TryGetValue(nodeIndex, out var flag)) return flag;
+        foreach (var ann in Document.FirstPersonMeshAnnotations)
+            if (ann.Node == nodeIndex) return ann.Flag;
+        return authoredDefault;
+    }
+
+    public void SetFirstPersonFlagOverride(int nodeIndex, VrmFirstPersonFlag? flag)
+    {
+        if (flag is null) _firstPersonOverrides.Remove(nodeIndex);
+        else _firstPersonOverrides[nodeIndex] = flag.Value;
+    }
+
+    public void ClearFirstPersonFlagOverrides() => _firstPersonOverrides.Clear();
 
     /// <summary>Clears all expression weights, including per-frame animation channels.</summary>
     public void ClearExpressions()
@@ -527,7 +593,7 @@ public sealed class AvatarPose
             }
         }
 
-        for (int i = 0; i < _materials.Length; i++) _materials[i] = VrmMaterialState.Rest(Document.Materials[i]);
+        for (int i = 0; i < _materials.Length; i++) _materials[i] = VrmMaterialState.Rest(GetEffectiveMaterial(i));
         var effective = ComputeEffectiveExpressionWeights();
         foreach (var (name, rawWeight) in effective)
         {
@@ -537,7 +603,7 @@ public sealed class AvatarPose
             {
                 var index = material.MaterialIndex;
                 if ((uint)index < _materials.Length)
-                    _materials[index] = _materials[index].Apply(Document.Materials[index], material, rawWeight);
+                    _materials[index] = _materials[index].Apply(GetEffectiveMaterial(index), material, rawWeight);
             }
             foreach (var bind in expr.MorphBindings)
             {
@@ -599,17 +665,18 @@ public sealed class AvatarPose
 
         foreach (var (name, expr) in Document.Expressions)
         {
+            var rule = GetEffectiveExpressionRule(expr);
             var rawInput = GetExpressionWeight(name);
             var input = float.IsFinite(rawInput) ? Math.Clamp(rawInput, 0f, 1f) : 0f;
-            var weight = expr.IsBinary ? (input >= 0.5f ? 1f : 0f) : input;
+            var weight = rule.IsBinary ? (input >= 0.5f ? 1f : 0f) : input;
             effective[name] = weight;
 
             if (!VrmExpressionKinds.IsBlink(name))
-                blinkRate += OverrideRate(expr.OverrideBlink, weight);
+                blinkRate += OverrideRate(rule.OverrideBlink, weight);
             if (!VrmExpressionKinds.IsLookAt(name))
-                lookAtRate += OverrideRate(expr.OverrideLookAt, weight);
+                lookAtRate += OverrideRate(rule.OverrideLookAt, weight);
             if (!VrmExpressionKinds.IsMouth(name))
-                mouthRate += OverrideRate(expr.OverrideMouth, weight);
+                mouthRate += OverrideRate(rule.OverrideMouth, weight);
         }
 
         blinkRate = Math.Clamp(blinkRate, 0f, 1f);
@@ -626,6 +693,7 @@ public sealed class AvatarPose
         foreach (var name in Document.Expressions.Keys)
         {
             if (!Document.Expressions.TryGetValue(name, out var expr)) continue;
+            var rule = GetEffectiveExpressionRule(expr);
             float factor;
             if (VrmExpressionKinds.IsBlink(name))
                 factor = blinkFactor;
@@ -637,7 +705,7 @@ public sealed class AvatarPose
                 continue;
 
             if (factor >= 1f - 1e-6f) continue;
-            if (expr.IsBinary)
+            if (rule.IsBinary)
             {
                 effective[name] = 0f;
             }
@@ -657,10 +725,11 @@ public sealed class AvatarPose
         foreach (var (name, expr) in Document.Expressions)
         {
             if (VrmExpressionKinds.IsLookAt(name)) continue;
+            var rule = GetEffectiveExpressionRule(expr);
             var rawInput = GetExpressionWeight(name);
             var input = float.IsFinite(rawInput) ? Math.Clamp(rawInput, 0f, 1f) : 0f;
-            var weight = expr.IsBinary ? (input >= 0.5f ? 1f : 0f) : input;
-            var rate = OverrideRate(expr.OverrideLookAt, weight);
+            var weight = rule.IsBinary ? (input >= 0.5f ? 1f : 0f) : input;
+            var rate = OverrideRate(rule.OverrideLookAt, weight);
             if (float.IsFinite(rate)) lookAtRate += rate;
         }
         return 1f - Math.Clamp(lookAtRate, 0f, 1f);
